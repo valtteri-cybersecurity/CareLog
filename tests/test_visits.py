@@ -3750,12 +3750,13 @@ def test_visit_functions_save_note_with_visit(
     ]
 
     cursor.execute(
-        "SELECT status, duration_minutes FROM visits WHERE id = %s",
+        "SELECT status, planned_duration_minutes, duration_minutes FROM visits WHERE id = %s",
         (visit_to_complete_id,)
     )
 
-    # The completion itself still uses the planned duration
-    assert cursor.fetchone() == ("completed", 60)
+    # The visit is completed. The planned duration stays in its own column
+    # and is not copied as the actual duration, which stays unknown.
+    assert cursor.fetchone() == ("completed", 60, None)
 
 
 def test_visit_functions_skip_empty_notes(
