@@ -261,7 +261,7 @@ def test_completing_visit_keeps_trip(integration_database, user_ids):
     assert visit["distance_km"] == Decimal("8.80")
     assert len(get_visit_trip(user_ids["worker"], visit_id)) == 3
 
-    # The planned duration is used as the actual one, as before
+    # The planned duration is not copied as the actual duration
     assert visit["planned_duration_minutes"] == 60
     assert visit["duration_minutes"] is None
 
