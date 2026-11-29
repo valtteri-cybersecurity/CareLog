@@ -300,12 +300,12 @@ def test_add_trip_closes_connection_on_error(monkeypatch):
 def test_get_trip_rejects_invalid_id():
     for trip_id in ("1", None, 0, -1):
         with pytest.raises(ValueError):
-            get_trip(trip_id)
+            get_trip(1, trip_id)
 
 
 def test_get_trip_rejects_boolean_id():
     with pytest.raises(ValueError):
-        get_trip(True)
+        get_trip(1, True)
 
 
 def test_get_trip_returns_trip(
@@ -345,7 +345,7 @@ def test_get_trip_returns_trip(
 
     trip_id = cursor.fetchone()[0]
 
-    trip = get_trip(trip_id)
+    trip = get_trip(user_ids["worker"], trip_id)
 
     # updated_at is set by the database
     assert trip.pop("updated_at") is not None
@@ -363,6 +363,7 @@ def test_get_trip_returns_trip(
 
 def test_get_trip_returns_none_if_not_found(
     postgres_cursor_with_trips,
+    user_ids,
     connect_to_test_postgres,
     monkeypatch
 ):
@@ -379,7 +380,7 @@ def test_get_trip_returns_none_if_not_found(
         get_test_connection
     )
 
-    trip = get_trip(999999)
+    trip = get_trip(user_ids["worker"], 999999)
 
     assert trip is None
 
@@ -418,12 +419,17 @@ def test_get_trip_closes_connection_on_error(monkeypatch):
     )
 
     monkeypatch.setattr(
+        "carelog.services.trips.get_active_user",
+        fake_active_user
+    )
+
+    monkeypatch.setattr(
         "carelog.services.trips.select_trip",
         select_then_fail
     )
 
     with pytest.raises(RuntimeError, match="Simulated select failure"):
-        get_trip(1)
+        get_trip(1, 1)
 
     assert connection.test_cursor.closed is True
     assert connection.closed is True
@@ -435,7 +441,7 @@ def test_get_trip_closes_connection_on_error(monkeypatch):
 def test_get_trips_rejects_invalid_client_id():
     for client_id in ("1", None, True, 0, -1):
         with pytest.raises(ValueError):
-            get_trips(client_id)
+            get_trips(1, client_id)
 
 
 def test_get_trips_returns_empty_list(
@@ -464,7 +470,7 @@ def test_get_trips_returns_empty_list(
 
     client_id = cursor.fetchone()[0]
 
-    trips = get_trips(client_id)
+    trips = get_trips(user_ids["worker"], client_id)
 
     assert trips == []
 
@@ -510,7 +516,7 @@ def test_get_trips_returns_sorted_trips(
             (client_id, start_location, destination, distance_km, user_ids["worker"])
         )
 
-    trips = get_trips(client_id)
+    trips = get_trips(user_ids["worker"], client_id)
 
     assert len(trips) == 3
 
@@ -577,7 +583,7 @@ def test_get_trips_excludes_other_clients_trips(
         (other_client_id, "Koti", "Kirjasto", user_ids["worker"])
     )
 
-    trips = get_trips(client_id)
+    trips = get_trips(user_ids["worker"], client_id)
 
     assert len(trips) == 1
     assert trips[0]["client_id"] == client_id
@@ -618,12 +624,17 @@ def test_get_trips_closes_connection_on_error(monkeypatch):
     )
 
     monkeypatch.setattr(
+        "carelog.services.trips.get_active_user",
+        fake_active_user
+    )
+
+    monkeypatch.setattr(
         "carelog.services.trips.select_trips",
         select_then_fail
     )
 
     with pytest.raises(RuntimeError, match="Simulated select failure"):
-        get_trips(1)
+        get_trips(1, 1)
 
     assert connection.test_cursor.closed is True
     assert connection.closed is True
@@ -1065,7 +1076,7 @@ def test_delete_trip_rolls_back_on_error(
     def get_test_connection():
         return connect_to_test_postgres(database=database)
 
-    def delete_then_fail(cursor, trip_id):
+    def delete_then_fail(cursor, trip_id, creator_user_id):
         cursor.execute(
             "DELETE FROM trips WHERE id = %s",
             (trip_id,)
@@ -1143,7 +1154,7 @@ def test_delete_trip_closes_connection_on_error(monkeypatch):
     # The fake cursor cannot run the user check, so it is replaced
     monkeypatch.setattr("carelog.services.trips.get_active_user", fake_active_user)
 
-    def delete_then_fail(cursor, trip_id):
+    def delete_then_fail(cursor, trip_id, creator_user_id):
         raise RuntimeError("Simulated delete failure")
 
     monkeypatch.setattr(
@@ -1488,20 +1499,33 @@ def test_trip_saves_creator_and_latest_editor(
 
     trip_id = add_trip(worker_id, client_id, "Koti", "Kauppa")
 
-    trip = get_trip(trip_id)
+    trip = get_trip(user_ids["worker"], trip_id)
     assert trip["created_by_user_id"] == worker_id
     assert trip["updated_by_user_id"] is None
 
     # Saved trips are shared: another worker may change the trip
     assert update_trip(other_worker_id, trip_id, {"distance_km": Decimal("4.50")})
 
-    trips = get_trips(client_id)
+    trips = get_trips(user_ids["worker"], client_id)
     assert len(trips) == 1
     assert trips[0]["created_by_user_id"] == worker_id
     assert trips[0]["updated_by_user_id"] == other_worker_id
 
-    assert delete_trip(other_worker_id, trip_id) is True
-    assert get_trip(trip_id) is None
+    assert delete_trip(other_worker_id, trip_id) is False
+    assert get_trip(other_worker_id, trip_id) == trips[0]
+
+    admin_id = user_ids["admin"]
+    admin_trip_id = add_trip(admin_id, client_id, "Koti", "Apteekki")
+    admin_trip = get_trip(worker_id, admin_trip_id)
+    assert delete_trip(worker_id, admin_trip_id) is False
+    assert get_trip(worker_id, admin_trip_id) == admin_trip
+
+    assert delete_trip(worker_id, trip_id) is True
+    assert get_trip(user_ids["worker"], trip_id) is None
+
+    other_trip_id = add_trip(other_worker_id, client_id, "Koti", "Kirjasto")
+    assert delete_trip(admin_id, other_trip_id) is True
+    assert get_trip(worker_id, other_trip_id) is None
 
 
 def test_trip_writes_reject_missing_and_inactive_users(

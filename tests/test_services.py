@@ -221,27 +221,27 @@ def test_add_service_rolls_back_on_error(
 
 def test_get_service_rejects_invalid_id_type():
     with pytest.raises(ValueError):
-        get_service("123")
+        get_service(1, "123")
 
 
 def test_get_service_rejects_none_id():
     with pytest.raises(ValueError):
-        get_service(None)
+        get_service(1, None)
 
 
 def test_get_service_rejects_boolean_id():
     with pytest.raises(ValueError):
-        get_service(True)
+        get_service(1, True)
 
 
 def test_get_service_rejects_zero_id():
     with pytest.raises(ValueError):
-        get_service(0)
+        get_service(1, 0)
 
 
 def test_get_service_rejects_negative_id():
     with pytest.raises(ValueError):
-        get_service(-1)
+        get_service(1, -1)
 
 
 def test_get_service_returns_service(
@@ -278,7 +278,7 @@ def test_get_service_returns_service(
 
     service_id = cursor.fetchone()[0]
 
-    service = get_service(service_id)
+    service = get_service(user_ids["worker"], service_id)
 
     assert isinstance(service, dict)
     assert service["id"] == service_id
@@ -289,6 +289,7 @@ def test_get_service_returns_service(
 
 def test_get_service_returns_none_if_not_found(
     postgres_cursor_with_clients_and_services,
+    user_ids,
     connect_to_test_postgres,
     monkeypatch
 ):
@@ -305,7 +306,7 @@ def test_get_service_returns_none_if_not_found(
         get_test_connection
     )
 
-    service = get_service(999999)
+    service = get_service(user_ids["worker"], 999999)
 
     assert service is None
 
@@ -344,12 +345,17 @@ def test_get_service_closes_connection_on_error(monkeypatch):
     )
 
     monkeypatch.setattr(
+        "carelog.services.services.get_active_user",
+        fake_active_user
+    )
+
+    monkeypatch.setattr(
         "carelog.services.services.select_service",
         select_then_fail
     )
 
     with pytest.raises(RuntimeError, match="Simulated select failure"):
-        get_service(1)
+        get_service(1, 1)
 
     assert connection.test_cursor.closed is True
     assert connection.closed is True
@@ -361,6 +367,7 @@ def test_get_service_closes_connection_on_error(monkeypatch):
 
 def test_get_services_returns_empty_list(
     postgres_cursor_with_clients_and_services,
+    user_ids,
     connect_to_test_postgres,
     monkeypatch
 ):
@@ -377,7 +384,7 @@ def test_get_services_returns_empty_list(
         get_test_connection
     )
 
-    services = get_services()
+    services = get_services(user_ids["worker"])
 
     assert services == []
 
@@ -437,7 +444,7 @@ def test_get_services_returns_sorted_services(
         ("Kaupassa käynti", "Asiointiapu", Decimal("40.00"), user_ids["worker"])
     )
 
-    services = get_services()
+    services = get_services(user_ids["worker"])
 
     assert len(services) == 3
 
@@ -487,12 +494,17 @@ def test_get_services_closes_connection_on_error(monkeypatch):
     )
 
     monkeypatch.setattr(
+        "carelog.services.services.get_active_user",
+        fake_active_user
+    )
+
+    monkeypatch.setattr(
         "carelog.services.services.select_services",
         select_then_fail
     )
 
     with pytest.raises(RuntimeError, match="Simulated select failure"):
-        get_services()
+        get_services(1)
 
     assert connection.test_cursor.closed is True
     assert connection.closed is True
@@ -571,8 +583,16 @@ def test_update_service_changes_name_and_rate(
 
     service_id = cursor.fetchone()[0]
 
+    original = get_service(user_ids["worker"], service_id)
+    with pytest.raises(PermissionError, match="Only an admin can change the hourly rate"):
+        update_service(
+            user_ids["worker"], service_id,
+            {"name": "Apteekkiasiointi", "default_hourly_rate": Decimal("40.25")},
+        )
+    assert get_service(user_ids["worker"], service_id) == original
+
     updated = update_service(
-        user_ids["worker"],
+        user_ids["admin"],
         service_id,
         {
             "name": "  Apteekkiasiointi  ",
@@ -633,8 +653,13 @@ def test_update_service_clears_description_and_rate(
 
     service_id = cursor.fetchone()[0]
 
+    original = get_service(user_ids["worker"], service_id)
+    with pytest.raises(PermissionError, match="Only an admin can change the hourly rate"):
+        update_service(user_ids["worker"], service_id, {"default_hourly_rate": None})
+    assert get_service(user_ids["worker"], service_id) == original
+
     updated = update_service(
-        user_ids["worker"],
+        user_ids["admin"],
         service_id,
         {
             "description": None,
@@ -826,7 +851,7 @@ def test_service_saves_creator_and_latest_editor(
 
     service_id = add_service(worker_id, "Ulkoilu")
 
-    service = get_service(service_id)
+    service = get_service(user_ids["worker"], service_id)
     assert service["created_by_user_id"] == worker_id
     assert service["updated_by_user_id"] is None
     created_updated_at = service["updated_at"]
@@ -834,7 +859,7 @@ def test_service_saves_creator_and_latest_editor(
     assert update_service(admin_id, service_id, {"default_hourly_rate": Decimal("32.00")})
 
     # get_services() returns the same user columns as get_service()
-    service = get_services()[0]
+    service = get_services(user_ids["worker"])[0]
     assert service["created_by_user_id"] == worker_id
     assert service["updated_by_user_id"] == admin_id
     assert service["updated_at"] >= created_updated_at

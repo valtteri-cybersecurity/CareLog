@@ -9,6 +9,7 @@ from carelog.services.user_validation import (
     get_owner_filter,
     validate_user_id,
 )
+from carelog.services.text_validation import reject_null_character
 
 
 def validate_note_content(content: str) -> str:
@@ -18,6 +19,8 @@ def validate_note_content(content: str) -> str:
 
     if not isinstance(content, str):
         raise ValueError("Note content must be a string")
+
+    reject_null_character(content, "Note content")
 
     # strip() removes spaces, tabs and line breaks only from the edges.
     # Line breaks inside the text are kept.

@@ -1,6 +1,7 @@
 import threading
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -2098,6 +2099,19 @@ def test_update_visit_rejects_invalid_changes(monkeypatch):
             update_visit(1, 1, changes)
 
 
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"priority": 0, "status": "completed"}, "Invalid visit field"),
+        ({"planned_date": "invalid", "priority": 0}, "Priority must be between 1 and 3"),
+        ({"planned_at": "invalid", "planned_week": date(2026, 11, 24)}, "Planned week must be a Monday"),
+    ],
+)
+def test_update_visit_checks_changes_in_order_before_opening_database(changes, message):
+    with pytest.raises(ValueError, match=message):
+        update_visit(1, 1, changes)
+
+
 def test_update_visit_changes_service_priority_and_duration(
     postgres_cursor_with_visit_scheduling,
     user_ids,
@@ -2632,6 +2646,8 @@ def test_complete_visit_rejects_invalid_times_and_duration():
         {"started_at": datetime(2026, 11, 18, 10, 0)},
         {"started_at": tomorrow},
         {"ended_at": datetime(2026, 11, 18, 11, 0, tzinfo=HELSINKI)},
+        {"duration_minutes": 45, "ended_at": datetime(2026, 11, 18, 11, 0, tzinfo=HELSINKI)},
+        {"started_at": tomorrow - timedelta(days=2), "ended_at": tomorrow},
         {
             "started_at": datetime(2026, 11, 18, 10, 0, tzinfo=HELSINKI),
             "ended_at": datetime(2026, 11, 18, 9, 0, tzinfo=HELSINKI),
@@ -2652,7 +2668,53 @@ def test_complete_visit_rejects_invalid_times_and_duration():
             complete_visit(1, 1, **values)
 
 
-def test_complete_visit_with_one_click_uses_plan(
+@pytest.mark.parametrize(
+    ("actual", "duration", "start", "end"),
+    [
+        ({}, None, None, None),
+        ({"duration_minutes": 45}, 45, None, None),
+        (
+            {"started_at": datetime(2026, 3, 18, 12, 0, tzinfo=HELSINKI)},
+            None, datetime(2026, 3, 18, 10, 0), None,
+        ),
+        (
+            {
+                "started_at": datetime(2026, 3, 18, 12, 0, tzinfo=HELSINKI),
+                "duration_minutes": 45,
+            },
+            45, datetime(2026, 3, 18, 10, 0), None,
+        ),
+        (
+            {
+                "started_at": datetime(2026, 3, 18, 12, 0, tzinfo=HELSINKI),
+                "ended_at": datetime(2026, 3, 18, 13, 15, tzinfo=HELSINKI),
+            },
+            75, datetime(2026, 3, 18, 10, 0), datetime(2026, 3, 18, 11, 15),
+        ),
+    ],
+)
+def test_complete_visit_saves_only_actual_values(monkeypatch, actual, duration, start, end):
+    connection = Mock()
+    visit = {
+        "status": "planned",
+        "planned_date": date(2026, 3, 18),
+        "planned_at": datetime(2026, 3, 18, 8, 0),
+        "planned_duration_minutes": 120,
+    }
+    save = Mock(return_value=True)
+    monkeypatch.setattr("carelog.services.visits.get_postgres_connection", Mock(return_value=connection))
+    monkeypatch.setattr("carelog.services.visits.get_active_user", fake_active_user)
+    monkeypatch.setattr("carelog.services.visits.select_visit", Mock(return_value=visit))
+    monkeypatch.setattr("carelog.services.visits.complete_visit_record", save)
+
+    assert complete_visit(1, 2, **actual) is True
+    save.assert_called_once_with(
+        connection.cursor.return_value, 1, 2, date(2026, 3, 18), duration, start, end
+    )
+    connection.commit.assert_called_once_with()
+
+
+def test_complete_visit_with_one_click_keeps_actual_times_unknown(
     postgres_cursor_with_visit_scheduling,
     user_ids,
     connect_to_test_postgres,
@@ -2709,14 +2771,13 @@ def test_complete_visit_with_one_click_uses_plan(
         (visit_id,)
     )
 
-    # The planned day, time and duration are accepted as the actual ones.
-    # 10.00–12.00 in Helsinki is 08.00–10.00 UTC.
+    # Only the calendar day defaults to the planned day.
     assert cursor.fetchone() == (
         "completed",
         date(2026, 11, 18),
-        120,
-        datetime(2026, 11, 18, 8, 0),
-        datetime(2026, 11, 18, 10, 0),
+        None,
+        None,
+        None,
     )
 
     cursor.execute(
@@ -2794,13 +2855,12 @@ def test_complete_visit_with_changed_duration(
         (visit_id,)
     )
 
-    # The start stays, the end follows the new duration, and the
-    # planned duration is kept as it was
+    # An actual duration alone does not establish either clock time.
     assert cursor.fetchone() == (
         120,
         90,
-        datetime(2026, 11, 18, 8, 0),
-        datetime(2026, 11, 18, 9, 30),
+        None,
+        None,
     )
 
 
@@ -2872,7 +2932,7 @@ def test_complete_visit_with_own_day_or_times(
 
     cursor.execute(sql, (other_day_visit_id,))
 
-    assert cursor.fetchone() == (date(2026, 11, 19), 120, None, None)
+    assert cursor.fetchone() == (date(2026, 11, 19), None, None, None)
 
     cursor.execute(sql, (own_times_visit_id,))
 
@@ -2942,12 +3002,11 @@ def test_complete_visit_before_planned_end_time(
         (visit_id,)
     )
 
-    # The planned times are not saved as actual times, because the end
-    # would be in the future. The day and the duration are kept.
+    # The calendar day is kept and the missing actual values stay unknown.
     assert cursor.fetchone() == (
         "completed",
         planned_at.date(),
-        120,
+        None,
         None,
         None,
     )
@@ -3027,7 +3086,7 @@ def test_complete_visit_without_exact_times(
     completed_date, duration, started_at, ended_at = cursor.fetchone()
 
     assert completed_date in (today_before, today_after)
-    assert duration == 60
+    assert duration is None
     assert started_at is None
     assert ended_at is None
 
@@ -3122,7 +3181,7 @@ def test_complete_visit_rejects_completed_and_cancelled_visits(
         (visit_id,)
     )
 
-    assert cursor.fetchone()[0] == 60
+    assert cursor.fetchone()[0] is None
 
     cursor.execute(
         "SELECT status, completed_date FROM visits WHERE id = %s",
@@ -4132,7 +4191,7 @@ def test_update_visit_uses_current_locked_schedule(lock_database, user_ids):
     assert cursor.fetchone() == (date(2026, 11, 30), date(2026, 12, 2), None)
 
 
-def test_complete_visit_uses_current_planned_duration(lock_database, user_ids):
+def test_complete_visit_waits_for_plan_update_without_copying_duration(lock_database, user_ids):
     cursor, visit_id, other_connection = lock_database
 
     # A visit planned in the past, without an exact time, for 60 minutes
@@ -4168,9 +4227,7 @@ def test_complete_visit_uses_current_planned_duration(lock_database, user_ids):
         (visit_id,)
     )
 
-    # The default duration comes from the current plan, and the plan
-    # itself is not changed.
-    assert cursor.fetchone() == ("completed", date(2026, 11, 20), 90, 90)
+    assert cursor.fetchone() == ("completed", date(2026, 11, 20), None, 90)
 
 
 @pytest.mark.parametrize(
@@ -4268,7 +4325,7 @@ def test_update_and_complete_still_work_normally(lock_database, user_ids):
 
     assert visit["status"] == "completed"
     assert visit["completed_date"] == date(2026, 11, 20)
-    assert visit["duration_minutes"] == 45
+    assert visit["duration_minutes"] is None
     assert visit["priority"] == 1
 
     cursor.execute("SELECT content FROM visit_notes WHERE visit_id = %s", (visit_id,))
@@ -4424,7 +4481,7 @@ def test_get_client_does_not_wait_for_client_lock(client_lock_database, user_ids
     with other_connection.cursor() as other_cursor:
         archive_client_record(other_cursor, user_ids["admin"], client_id)
 
-    thread, done, outcome = start_in_thread(get_client, client_id)
+    thread, done, outcome = start_in_thread(get_client, user_ids["worker"], client_id)
 
     # get_client() does not lock, so it returns at once with the last
     # committed values.

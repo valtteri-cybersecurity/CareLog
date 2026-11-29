@@ -9,7 +9,8 @@ from carelog.database.repositories.update_trip import (
     ALLOWED_FIELDS,
     update_trip_record,
 )
-from carelog.services.user_validation import get_active_user, validate_user_id
+from carelog.services.user_validation import get_active_user, get_owner_filter, validate_user_id
+from carelog.services.text_validation import reject_null_character
 
 
 def validate_distance_km(
@@ -73,6 +74,8 @@ def validate_trip_leg(leg: dict) -> dict:
         if not isinstance(location, str):
             raise ValueError("Location must be a string")
 
+        reject_null_character(location, "Location")
+
         location = location.strip()
 
         if not location:
@@ -112,9 +115,9 @@ def leg_from_trip(trip: dict) -> dict:
     return validate_trip_leg(leg)
 
 
-def calculate_trip_distance(legs: list[dict]) -> Decimal | None:
+def validate_and_measure_trip(legs: list[dict]) -> tuple[list[dict], Decimal | None]:
 
-    # Validates every leg of a trip and returns the total distance.
+    # Returns cleaned copies of the legs and their total distance.
     # If the distance of even one leg is unknown (None), the total is
     # unknown too and None is returned. 0 is a known distance.
 
@@ -124,6 +127,7 @@ def calculate_trip_distance(legs: list[dict]) -> Decimal | None:
     if not legs:
         raise ValueError("A trip needs at least one leg")
 
+    validated_legs = []
     total_km = Decimal("0.00")
     distance_unknown = False
 
@@ -131,6 +135,7 @@ def calculate_trip_distance(legs: list[dict]) -> Decimal | None:
     # invalid leg later in the list is never hidden by a None.
     for leg in legs:
         validated_leg = validate_trip_leg(leg)
+        validated_legs.append(validated_leg)
 
         if validated_leg["distance_km"] is None:
             distance_unknown = True
@@ -142,8 +147,13 @@ def calculate_trip_distance(legs: list[dict]) -> Decimal | None:
         raise ValueError("Total distance exceeds database limit")
 
     if distance_unknown:
-        return None
+        return validated_legs, None
 
+    return validated_legs, total_km
+
+
+def calculate_trip_distance(legs: list[dict]) -> Decimal | None:
+    _, total_km = validate_and_measure_trip(legs)
     return total_km
 
 
@@ -174,6 +184,8 @@ def add_trip(
     if not isinstance(start_location, str):
         raise ValueError("Start location must be a string")
 
+    reject_null_character(start_location, "Start location")
+
     start_location = start_location.strip()
 
     if not start_location:
@@ -186,6 +198,8 @@ def add_trip(
 
     if not isinstance(destination, str):
         raise ValueError("Destination must be a string")
+
+    reject_null_character(destination, "Destination")
 
     destination = destination.strip()
 
@@ -236,7 +250,16 @@ def add_trip(
             connection.close()
 
 
-def get_trip(trip_id: int) -> dict | None:
+def get_trip(actor_user_id: int, trip_id: int) -> dict | None:
+
+    # Saved trips are shared route suggestions of a client, without an
+    # owner: every active admin and worker may read them. The actual
+    # mileage of a visit is in visit_trip_legs and belongs to the
+    # worker of the visit (see visit_trips.py).
+
+    # Actor validation
+
+    validate_user_id(actor_user_id)
 
     # Trip ID validation
 
@@ -255,6 +278,10 @@ def get_trip(trip_id: int) -> dict | None:
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
+        # Authorization, with the same cursor as the read below
+
+        get_active_user(cursor, actor_user_id)
+
         trip = select_trip(cursor, trip_id)
 
         return trip
@@ -267,7 +294,13 @@ def get_trip(trip_id: int) -> dict | None:
             connection.close()
 
 
-def get_trips(client_id: int) -> list[dict]:
+def get_trips(actor_user_id: int, client_id: int) -> list[dict]:
+
+    # Saved trips are shared, as in get_trip().
+
+    # Actor validation
+
+    validate_user_id(actor_user_id)
 
     # Client ID validation
 
@@ -285,6 +318,10 @@ def get_trips(client_id: int) -> list[dict]:
     try:
         connection = get_postgres_connection()
         cursor = connection.cursor()
+
+        # Authorization, with the same cursor as the read below
+
+        get_active_user(cursor, actor_user_id)
 
         trips = select_trips(cursor, client_id)
 
@@ -334,6 +371,8 @@ def update_trip(actor_user_id: int, trip_id: int, changes: dict) -> bool:
 
             if not isinstance(value, str):
                 raise ValueError("Location must be a string")
+
+            reject_null_character(value, "Location")
 
             value = value.strip()
 
@@ -411,11 +450,13 @@ def delete_trip(actor_user_id: int, trip_id: int) -> bool:
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
-        get_active_user(cursor, actor_user_id)
+        actor = get_active_user(cursor, actor_user_id)
+        creator_user_id = get_owner_filter(actor, None)
 
         deleted = delete_trip_record(
             cursor,
-            trip_id
+            trip_id,
+            creator_user_id
         )
 
         connection.commit()

@@ -222,13 +222,14 @@ def test_completing_visit_moves_it_from_planned_to_completed(planning_database, 
     assert after["completed_count"] == 1
     assert after["total_count"] == 1
     assert after["planned_minutes"] == 0
-    assert after["completed_minutes"] == 120
+    assert after["completed_minutes"] == 0
+    assert after["completed_unknown_duration_count"] == 1
 
     # The planned duration stays in its own column
     visit = get_visit(user_ids["worker"], visit_id)
 
     assert visit["planned_duration_minutes"] == 120
-    assert visit["duration_minutes"] == 120
+    assert visit["duration_minutes"] is None
 
 
 def test_visit_completed_in_another_week(planning_database, user_ids):

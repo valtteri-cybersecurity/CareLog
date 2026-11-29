@@ -11,6 +11,7 @@ from carelog.database.repositories.select_clients import select_clients
 from carelog.database.repositories.archive_client import archive_client_record
 from carelog.services.trips import validate_distance_km
 from carelog.services.user_validation import get_active_user, is_admin, validate_user_id
+from carelog.services.text_validation import reject_null_character
 
 
 def validate_postal_code(postal_code: str | None) -> str | None:
@@ -56,6 +57,9 @@ def add_client(
     if not isinstance(first_name, str) or not isinstance(last_name, str):
         raise ValueError("Names must be strings")
 
+    reject_null_character(first_name, "First name")
+    reject_null_character(last_name, "Last name")
+
     first_name = first_name.strip()
     last_name = last_name.strip()
 
@@ -75,6 +79,7 @@ def add_client(
         phone = None
     
     else:
+        reject_null_character(phone, "Phone number")
         phone = phone.strip()
         if phone == "":
             raise ValueError("Phone number cannot be spaces")
@@ -91,6 +96,7 @@ def add_client(
         email = None
 
     else:
+        reject_null_character(email, "Email")
         email = email.strip()
 
         if email == "":
@@ -121,6 +127,7 @@ def add_client(
         street_address = None
 
     else:
+        reject_null_character(street_address, "Street address")
         street_address = street_address.strip()
 
         if street_address == "":
@@ -144,6 +151,7 @@ def add_client(
         city = None
 
     else:
+        reject_null_character(city, "City")
         city = city.strip()
 
         if not city:
@@ -192,7 +200,15 @@ def add_client(
 
 
 
-def get_client(client_id: int) -> dict | None:
+def get_client(actor_user_id: int, client_id: int) -> dict | None:
+
+    # Clients are shared: every active admin and worker may read them.
+    # The actor is validated before the database is opened, and checked
+    # in the database before any client data is read.
+
+    # Actor validation
+
+    validate_user_id(actor_user_id)
 
     # Client ID validation
 
@@ -209,6 +225,12 @@ def get_client(client_id: int) -> dict | None:
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
+        # Authorization, with the same cursor as the read below
+
+        get_active_user(cursor, actor_user_id)
+
+        # Database operation
+
         client = select_client(cursor, client_id)
 
         return client
@@ -221,13 +243,26 @@ def get_client(client_id: int) -> dict | None:
             connection.close()
 
 
-def get_clients() -> list[dict]:
+def get_clients(actor_user_id: int) -> list[dict]:
+
+    # Clients are shared: every active admin and worker may read them.
+
+    # Actor validation
+
+    validate_user_id(actor_user_id)
+
     connection = None
     cursor = None
 
     try:
         connection = get_postgres_connection()
         cursor = connection.cursor()
+
+        # Authorization, with the same cursor as the read below
+
+        get_active_user(cursor, actor_user_id)
+
+        # Database operation
 
         clients = select_clients(cursor)
 
@@ -291,6 +326,8 @@ def update_client(actor_user_id: int, client_id: int, changes: dict) -> bool:
             if not isinstance(value, str):
                 raise ValueError("Name must be a string")
 
+            reject_null_character(value, "Name")
+
             value = value.strip()
 
             if not value:
@@ -305,6 +342,8 @@ def update_client(actor_user_id: int, client_id: int, changes: dict) -> bool:
 
             if not isinstance(value, str):
                 raise ValueError("Field must be a string")
+
+            reject_null_character(value, "Field")
 
             value = value.strip()
 
@@ -343,7 +382,10 @@ def update_client(actor_user_id: int, client_id: int, changes: dict) -> bool:
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
-        get_active_user(cursor, actor_user_id)
+        actor = get_active_user(cursor, actor_user_id)
+
+        if not is_admin(actor):
+            raise PermissionError("Only an admin can update clients")
 
         updated = update_client_record(
             cursor,
@@ -394,7 +436,10 @@ def archive_client(actor_user_id: int, client_id: int) -> bool:
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
-        get_active_user(cursor, actor_user_id)
+        actor = get_active_user(cursor, actor_user_id)
+
+        if not is_admin(actor):
+            raise PermissionError("Only an admin can archive clients")
 
         archived = archive_client_record(
             cursor,

@@ -1068,6 +1068,41 @@ def test_direct_sql_update_saves_history(history_database, user_ids):
     assert history[0]["edited_by_user_id"] == user_ids["admin"]
 
 
+def test_overlapping_transactions_record_note_edit_time(history_database, user_ids):
+    cursor, visit_id, note_id, get_test_connection = history_database
+    admin_id = user_ids["admin"]
+    worker_id = user_ids["worker"]
+    utc_clock = "SELECT clock_timestamp() AT TIME ZONE 'UTC'"
+
+    with get_test_connection() as early_connection:
+        with early_connection.cursor() as early_cursor:
+            set_actor(early_cursor, worker_id)
+
+            # A later transaction commits the first edit.
+            assert update_visit_note(admin_id, note_id, "Ensimmäinen muutos") is True
+
+            early_cursor.execute(utc_clock)
+            before_second_edit = early_cursor.fetchone()[0]
+            early_cursor.execute(
+                "UPDATE visit_notes SET content = %s WHERE id = %s",
+                ("Toinen muutos", note_id),
+            )
+            early_cursor.execute(utc_clock)
+            after_second_edit = early_cursor.fetchone()[0]
+
+    first, second = get_visit_note_history(worker_id, note_id)
+    assert first["id"] < second["id"]
+    assert first["new_content"] == second["old_content"] == "Ensimmäinen muutos"
+    assert second["new_content"] == "Toinen muutos"
+    assert first["edited_by_user_id"] == admin_id
+    assert second["edited_by_user_id"] == worker_id
+    assert first["edited_at"] <= before_second_edit <= second["edited_at"] <= after_second_edit
+
+    notes = get_visit_notes(worker_id, visit_id)
+    assert notes[0]["updated_at"] == second["edited_at"]
+    assert notes[0]["updated_by_user_id"] == worker_id
+
+
 def test_concurrent_edits_are_saved_one_at_a_time(history_database, user_ids):
     cursor, visit_id, note_id, get_test_connection = history_database
 

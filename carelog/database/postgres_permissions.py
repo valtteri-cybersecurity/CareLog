@@ -85,6 +85,43 @@ def grant_app_permissions(cursor, app_user, owner_user):
     cursor.execute(query.format(user))
 
 
+def check_app_view_permissions(cursor, app_user):
+    # The application has no privileges on user-defined views. Include
+    # other schemas and use relation IDs so search_path cannot hide a view.
+    cursor.execute("""
+        SELECT c.oid, n.nspname, c.relname
+        FROM pg_class AS c
+        JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('v', 'm')
+          AND left(n.nspname, 3) <> 'pg_'
+          AND n.nspname <> 'information_schema'
+        ORDER BY n.nspname, c.relname
+    """)
+
+    for view_id, schema, view in cursor.fetchall():
+        for privilege in TABLE_PRIVILEGES:
+            # PostgreSQL checks effective rights, including PUBLIC and
+            # inherited grants. Column-only grants must also be rejected.
+            cursor.execute(
+                "SELECT has_table_privilege(%s, %s::oid, %s)",
+                (app_user, view_id, privilege),
+            )
+            has_privilege = cursor.fetchone()[0]
+
+            if not has_privilege and privilege in COLUMN_PRIVILEGES:
+                cursor.execute(
+                    "SELECT has_any_column_privilege(%s, %s::oid, %s)",
+                    (app_user, view_id, privilege),
+                )
+                has_privilege = cursor.fetchone()[0]
+
+            if has_privilege:
+                raise RuntimeError(
+                    f"Application account has excessive privilege: "
+                    f"{privilege} on view {schema}.{view}. Manual review required"
+                )
+
+
 def check_app_permissions(cursor, app_user):
     # The application account must be an ordinary login account.
     cursor.execute("""
@@ -279,6 +316,8 @@ def check_app_permissions(cursor, app_user):
                     f"Application account can read users.{column}. "
                     "Manual review required"
                 )
+
+    check_app_view_permissions(cursor, app_user)
 
     # Identity columns do not need sequence privileges. Changing a sequence
     # could break the id values of new rows.

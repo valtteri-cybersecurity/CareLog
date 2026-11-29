@@ -26,9 +26,9 @@ def select_visit_note_history(
         sql += " AND v.user_id = %s"
         values.append(owner_user_id)
 
-    # Oldest change first. Changes saved at the same time are ordered by
-    # id, which grows in the order the rows were added.
-    sql += " ORDER BY h.edited_at ASC, h.id ASC"
+    # The note is locked while its edit is saved, so its history IDs
+    # follow edit order even if the timestamps are out of order.
+    sql += " ORDER BY h.id ASC"
 
     cursor.execute(sql, tuple(values))
 

@@ -98,7 +98,14 @@ def resolve_owner_id(cursor: Cursor, actor: dict, user_id: int | None) -> int:
     #
     # actor must come from get_active_user().
 
-    if user_id is None or user_id == actor["id"]:
+    if user_id is None:
+        return actor["id"]
+
+    # Validated before the comparison below: in Python True == 1 and
+    # 1.0 == 1, so an invalid ID could otherwise pass as the actor's own.
+    validate_user_id(user_id)
+
+    if user_id == actor["id"]:
         return actor["id"]
 
     check_worker_access(actor, user_id)

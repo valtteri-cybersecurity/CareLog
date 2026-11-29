@@ -172,7 +172,7 @@ def test_unmocked_service_call_is_blocked(monkeypatch):
     monkeypatch.setattr(postgres_connection, "load_postgres_config", fake_load_config)
 
     with pytest.raises(DatabaseConnectionBlocked):
-        services.get_services()
+        services.get_services(1)
 
 
 def test_failed_mock_still_blocks_connection(monkeypatch):
@@ -189,7 +189,7 @@ def test_failed_mock_still_blocks_connection(monkeypatch):
     monkeypatch.setattr(postgres_connection, "load_postgres_config", fake_load_config)
 
     with pytest.raises(DatabaseConnectionBlocked):
-        services.get_service(1)
+        services.get_service(1, 1)
 
 
 def test_migration_connection_is_blocked(monkeypatch):
