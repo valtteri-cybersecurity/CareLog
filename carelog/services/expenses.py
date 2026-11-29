@@ -19,6 +19,7 @@ from carelog.services.user_validation import (
     resolve_owner_id,
     validate_user_id,
 )
+from carelog.services.text_validation import reject_null_character
 
 
 # expense_date is the user's local calendar day.
@@ -110,6 +111,8 @@ def validate_expense_description(description: str | None) -> str | None:
 
     if not isinstance(description, str):
         raise ValueError("Description must be a string")
+
+    reject_null_character(description, "Description")
 
     description = description.strip()
 

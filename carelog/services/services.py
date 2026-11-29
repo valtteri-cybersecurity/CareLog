@@ -8,7 +8,9 @@ from carelog.database.repositories.update_service import (
     ALLOWED_FIELDS,
     update_service_record,
 )
-from carelog.services.user_validation import get_active_user, validate_user_id
+from carelog.services.price_validation import validate_price
+from carelog.services.user_validation import get_active_user, is_admin, validate_user_id
+from carelog.services.text_validation import reject_null_character
 
 
 def add_service(
@@ -28,6 +30,8 @@ def add_service(
     if not isinstance(name, str):
         raise ValueError("Service name must be a string")
 
+    reject_null_character(name, "Service name")
+
     name = name.strip()
 
     if not name:
@@ -43,6 +47,8 @@ def add_service(
         if not isinstance(description, str):
             raise ValueError("Description must be a string")
 
+        reject_null_character(description, "Description")
+
         description = description.strip()
 
         if not description:
@@ -55,27 +61,7 @@ def add_service(
 
     # Hourly rate validation
 
-    if default_hourly_rate is not None:
-
-        if isinstance(default_hourly_rate, bool):
-            raise ValueError("Hourly rate must be a number")
-
-        if not isinstance(default_hourly_rate, (int, float, Decimal)):
-            raise ValueError("Hourly rate must be a number")
-
-        default_hourly_rate = Decimal(str(default_hourly_rate))
-
-        if not default_hourly_rate.is_finite():
-            raise ValueError("Hourly rate must be finite")
-
-        if default_hourly_rate < 0:
-            raise ValueError("Hourly rate cannot be negative")
-
-        if default_hourly_rate > Decimal("99999999.99"):
-            raise ValueError("Hourly rate exceeds database limit")
-
-        if default_hourly_rate != default_hourly_rate.quantize(Decimal("0.01")):
-            raise ValueError("Hourly rate cannot exceed two decimal places")
+    default_hourly_rate = validate_price(default_hourly_rate, "Hourly rate")
 
     # Database operation
 
@@ -113,7 +99,16 @@ def add_service(
             connection.close()
 
 
-def get_service(service_id: int) -> dict | None:
+def get_service(actor_user_id: int, service_id: int) -> dict | None:
+
+    # Services and their prices are shared: every active admin and
+    # worker may read them. The actor is validated before the database
+    # is opened, and checked in the database before any service data is
+    # read.
+
+    # Actor validation
+
+    validate_user_id(actor_user_id)
 
     # Service ID validation
 
@@ -132,6 +127,10 @@ def get_service(service_id: int) -> dict | None:
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
+        # Authorization, with the same cursor as the read below
+
+        get_active_user(cursor, actor_user_id)
+
         service = select_service(cursor, service_id)
 
         return service
@@ -145,7 +144,13 @@ def get_service(service_id: int) -> dict | None:
 
 
 
-def get_services() -> list[dict]:
+def get_services(actor_user_id: int) -> list[dict]:
+
+    # Services are shared: every active admin and worker may read them.
+
+    # Actor validation
+
+    validate_user_id(actor_user_id)
 
     connection = None
     cursor = None
@@ -153,6 +158,10 @@ def get_services() -> list[dict]:
     try:
         connection = get_postgres_connection()
         cursor = connection.cursor()
+
+        # Authorization, with the same cursor as the read below
+
+        get_active_user(cursor, actor_user_id)
 
         services = select_services(cursor)
 
@@ -204,6 +213,8 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
             if not isinstance(value, str):
                 raise ValueError("Service name must be a string")
 
+            reject_null_character(value, "Service name")
+
             value = value.strip()
 
             if not value:
@@ -224,6 +235,8 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
                 if not isinstance(value, str):
                     raise ValueError("Description must be a string")
 
+                reject_null_character(value, "Description")
+
                 value = value.strip()
 
                 if not value:
@@ -239,30 +252,7 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
         # Hourly rate validation
 
         if field == "default_hourly_rate":
-
-            if value is not None:
-
-                if isinstance(value, bool):
-                    raise ValueError("Hourly rate must be a number")
-
-                if not isinstance(value, (int, float, Decimal)):
-                    raise ValueError("Hourly rate must be a number")
-
-                value = Decimal(str(value))
-
-                if not value.is_finite():
-                    raise ValueError("Hourly rate must be finite")
-
-                if value < 0:
-                    raise ValueError("Hourly rate cannot be negative")
-
-                if value > Decimal("99999999.99"):
-                    raise ValueError("Hourly rate exceeds database limit")
-
-                if value != value.quantize(Decimal("0.01")):
-                    raise ValueError("Hourly rate cannot exceed two decimal places")
-
-            validated_changes[field] = value
+            validated_changes[field] = validate_price(value, "Hourly rate")
             continue
 
     # Database operation
@@ -274,7 +264,10 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
-        get_active_user(cursor, actor_user_id)
+        actor = get_active_user(cursor, actor_user_id)
+
+        if "default_hourly_rate" in validated_changes and not is_admin(actor):
+            raise PermissionError("Only an admin can change the hourly rate")
 
         updated = update_service_record(
             cursor,

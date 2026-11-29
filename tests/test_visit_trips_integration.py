@@ -109,7 +109,7 @@ def test_default_route_is_copied_into_visit(integration_database, user_ids):
     service_id = create_service(cursor, user_ids["admin"])
 
     trip_id = add_trip(actor_id, client_id, "Hilman koti", "Ruokakauppa", Decimal("3.20"))
-    trip = get_trip(trip_id)
+    trip = get_trip(user_ids["worker"], trip_id)
 
     leg = leg_from_trip(trip)
 
@@ -132,7 +132,7 @@ def test_default_route_is_copied_into_visit(integration_database, user_ids):
     assert get_visit(user_ids["worker"], visit_id)["distance_km"] == Decimal("3.20")
 
     # The saved trip itself is not changed
-    assert get_trip(trip_id) == trip
+    assert get_trip(user_ids["worker"], trip_id) == trip
 
     # The legs table has no link to the trips table
     column_names = []
@@ -157,19 +157,19 @@ def test_changing_or_deleting_default_route_keeps_history(integration_database, 
         client_id, service_id, planned_date=date(2026, 11, 25)
     )
 
-    save_visit_trip(user_ids["worker"], visit_id, [leg_from_trip(get_trip(trip_id))])
+    save_visit_trip(user_ids["worker"], visit_id, [leg_from_trip(get_trip(user_ids["worker"], trip_id))])
 
     # The saved route gets longer later
     update_trip(actor_id, trip_id, {"distance_km": Decimal("4.50")})
 
-    assert get_trip(trip_id)["distance_km"] == Decimal("4.50")
+    assert get_trip(user_ids["worker"], trip_id)["distance_km"] == Decimal("4.50")
     assert get_visit_trip(user_ids["worker"], visit_id)[0]["distance_km"] == Decimal("3.20")
     assert get_visit(user_ids["worker"], visit_id)["distance_km"] == Decimal("3.20")
 
     # The saved route is deleted; the visit's history stays
     assert delete_trip(actor_id, trip_id) is True
 
-    assert get_trip(trip_id) is None
+    assert get_trip(user_ids["worker"], trip_id) is None
     assert get_saved_legs(cursor, visit_id) == [
         (1, "Hilman koti", "Ruokakauppa", Decimal("3.20")),
     ]
@@ -261,9 +261,9 @@ def test_completing_visit_keeps_trip(integration_database, user_ids):
     assert visit["distance_km"] == Decimal("8.80")
     assert len(get_visit_trip(user_ids["worker"], visit_id)) == 3
 
-    # The planned duration is used as the actual one, as before
+    # The planned duration is not copied as the actual duration
     assert visit["planned_duration_minutes"] == 60
-    assert visit["duration_minutes"] == 60
+    assert visit["duration_minutes"] is None
 
 
 def test_trip_added_after_completion(integration_database, user_ids):

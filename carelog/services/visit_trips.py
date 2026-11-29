@@ -6,7 +6,7 @@ from carelog.database.repositories.select_visit_status_for_update import (
 )
 from carelog.database.repositories.select_visit_trip_legs import select_visit_trip_legs
 from carelog.database.repositories.update_visit_distance import update_visit_distance
-from carelog.services.trips import calculate_trip_distance, validate_trip_leg
+from carelog.services.trips import validate_and_measure_trip
 from carelog.services.user_validation import (
     get_active_user,
     get_owner_filter,
@@ -36,17 +36,8 @@ def save_visit_trip(actor_user_id: int, visit_id: int, legs: list[dict]) -> bool
     if visit_id <= 0:
         raise ValueError("Visit ID must be positive")
 
-    # Legs validation, before the database is touched.
-    # calculate_trip_distance() checks the list and every leg, and returns
-    # None if any distance is unknown.
-
-    total_km = calculate_trip_distance(legs)
-
-    # The cleaned copies of the legs are the ones that are saved
-    validated_legs = []
-
-    for leg in legs:
-        validated_legs.append(validate_trip_leg(leg))
+    # Calculate the total from the same cleaned legs that will be saved.
+    validated_legs, total_km = validate_and_measure_trip(legs)
 
     # Database operation
 

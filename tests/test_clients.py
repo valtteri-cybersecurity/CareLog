@@ -3,6 +3,19 @@ from decimal import Decimal
 import pytest
 
 from carelog.services.clients import add_client, get_client, get_clients, update_client, archive_client
+from tests.postgres_helpers import fake_active_user
+
+
+@pytest.fixture(autouse=True)
+def block_real_database(monkeypatch):
+
+    # A test that does not replace the connection with the test database
+    # must never reach the real database.
+
+    def connection_not_allowed():
+        raise RuntimeError("Unexpected database connection in a test")
+
+    monkeypatch.setattr("carelog.services.clients.get_postgres_connection", connection_not_allowed)
 
 
 def test_add_client_rejects_empty_first_name():
@@ -85,7 +98,7 @@ def test_add_client_saves_to_database(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     assert isinstance(client_id, int)
     assert client_id > 0
@@ -155,7 +168,7 @@ def test_add_client_rolls_back_on_insert_error(
     )
 
     with pytest.raises(RuntimeError, match="Simulated insert failure"):
-        add_client(user_ids["worker"], "Hilma", "Virtanen")
+        add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     cursor.execute(
         """
@@ -188,7 +201,7 @@ def test_add_client_strips_whitespace(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "  Hilma  ", "  Virtanen  ")
+    client_id = add_client(user_ids["admin"], "  Hilma  ", "  Virtanen  ")
 
     cursor.execute(
         """
@@ -222,7 +235,7 @@ def test_add_client_saves_phone(
     )
 
     client_id = add_client(
-        user_ids["worker"],
+        user_ids["admin"],
         "Hilma",
         "Virtanen",
         " 0401234567 "
@@ -259,7 +272,7 @@ def test_add_client_saves_null_phone(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     cursor.execute(
         """
@@ -292,7 +305,7 @@ def test_add_client_saves_empty_phone_as_null(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen", "")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen", "")
 
     cursor.execute(
         """
@@ -344,7 +357,7 @@ def test_add_client_saves_email(
     )
 
     client_id = add_client(
-        user_ids["worker"],
+        user_ids["admin"],
         "Hilma",
         "Virtanen",
         email=" hilma@example.com "
@@ -381,7 +394,7 @@ def test_add_client_saves_null_email(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     cursor.execute(
         """
@@ -415,7 +428,7 @@ def test_add_client_saves_empty_email_as_null(
     )
 
     client_id = add_client(
-        user_ids["worker"],
+        user_ids["admin"],
         "Hilma",
         "Virtanen",
         email=""
@@ -495,7 +508,7 @@ def test_add_client_saves_street_address(
     )
 
     client_id = add_client(
-        user_ids["worker"],
+        user_ids["admin"],
         "Hilma",
         "Virtanen",
         street_address="  Kauppakatu 12  "
@@ -594,7 +607,7 @@ def test_add_client_saves_null_street_address(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     cursor.execute(
         "SELECT street_address FROM clients WHERE id = %s",
@@ -623,7 +636,7 @@ def test_add_client_saves_empty_street_address_as_null(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen", street_address="")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen", street_address="")
 
     cursor.execute(
         "SELECT street_address FROM clients WHERE id = %s",
@@ -655,7 +668,7 @@ def test_add_client_saves_postal_code(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen", postal_code=" 00100 ")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen", postal_code=" 00100 ")
 
     cursor.execute(
         "SELECT postal_code FROM clients WHERE id = %s",
@@ -684,7 +697,7 @@ def test_add_client_saves_null_postal_code(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     cursor.execute(
         "SELECT postal_code FROM clients WHERE id = %s",
@@ -713,7 +726,7 @@ def test_add_client_saves_empty_postal_code_as_null(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen", postal_code="")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen", postal_code="")
 
     cursor.execute(
         "SELECT postal_code FROM clients WHERE id = %s",
@@ -745,7 +758,7 @@ def test_add_client_saves_city(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen", city=" Tampere ")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen", city=" Tampere ")
 
     cursor.execute(
         "SELECT city FROM clients WHERE id = %s",
@@ -774,7 +787,7 @@ def test_add_client_saves_null_city(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     cursor.execute(
         "SELECT city FROM clients WHERE id = %s",
@@ -803,7 +816,7 @@ def test_add_client_saves_empty_city_as_null(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen", city="")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen", city="")
 
     cursor.execute(
         "SELECT city FROM clients WHERE id = %s",
@@ -836,7 +849,7 @@ def test_add_client_saves_distance(
     )
 
     client_id = add_client(
-        user_ids["worker"],
+        user_ids["admin"],
         "Hilma", "Virtanen", distance_from_home_km=3.5
     )
 
@@ -868,7 +881,7 @@ def test_client_distance_can_be_zero(
     )
 
     # 0 km is allowed, as in the database CHECK constraint
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen", distance_from_home_km=0)
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen", distance_from_home_km=0)
 
     cursor.execute(
         "SELECT distance_from_home_km FROM clients WHERE id = %s",
@@ -876,7 +889,7 @@ def test_client_distance_can_be_zero(
     )
     assert str(cursor.fetchone()[0]) == "0.00"
 
-    assert update_client(user_ids["worker"], client_id, {"distance_from_home_km": Decimal("4.57")}) is True
+    assert update_client(user_ids["admin"], client_id, {"distance_from_home_km": Decimal("4.57")}) is True
 
     cursor.execute(
         "SELECT distance_from_home_km FROM clients WHERE id = %s",
@@ -884,7 +897,7 @@ def test_client_distance_can_be_zero(
     )
     assert cursor.fetchone()[0] == Decimal("4.57")
 
-    assert update_client(user_ids["worker"], client_id, {"distance_from_home_km": 0.0}) is True
+    assert update_client(user_ids["admin"], client_id, {"distance_from_home_km": 0.0}) is True
 
     cursor.execute(
         "SELECT distance_from_home_km FROM clients WHERE id = %s",
@@ -912,7 +925,7 @@ def test_add_client_saves_null_distance(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
 
     cursor.execute(
         "SELECT distance_from_home_km FROM clients WHERE id = %s",
@@ -927,27 +940,27 @@ def test_add_client_saves_null_distance(
 
 def test_get_client_rejects_invalid_id_type():
     with pytest.raises(ValueError):
-        get_client("123")
+        get_client(1, "123")
 
 
 def test_get_client_rejects_none_id():
     with pytest.raises(ValueError):
-        get_client(None)
+        get_client(1, None)
 
 
 def test_get_client_rejects_boolean_id():
     with pytest.raises(ValueError):
-        get_client(True)
+        get_client(1, True)
 
 
 def test_get_client_rejects_zero_id():
     with pytest.raises(ValueError):
-        get_client(0)
+        get_client(1, 0)
 
 
 def test_get_client_rejects_negative_id():
     with pytest.raises(ValueError):
-        get_client(-1)
+        get_client(1, -1)
 
 
 def test_get_client_returns_client(
@@ -980,7 +993,7 @@ def test_get_client_returns_client(
 
     client_id = cursor.fetchone()[0]
 
-    client = get_client(client_id)
+    client = get_client(user_ids["worker"], client_id)
 
     assert isinstance(client, dict)
     assert client["id"] == client_id
@@ -991,6 +1004,7 @@ def test_get_client_returns_client(
 
 def test_get_client_returns_none_if_not_found(
     postgres_cursor_with_clients,
+    user_ids,
     connect_to_test_postgres,
     monkeypatch
 ):
@@ -1007,13 +1021,14 @@ def test_get_client_returns_none_if_not_found(
         get_test_connection
     )
 
-    client = get_client(999999)
+    client = get_client(user_ids["worker"], 999999)
 
     assert client is None
 
 
 def test_get_client_closes_connection_on_error(
     postgres_cursor_with_clients,
+    user_ids,
     connect_to_test_postgres,
     monkeypatch
 ):
@@ -1043,13 +1058,14 @@ def test_get_client_closes_connection_on_error(
     )
 
     with pytest.raises(RuntimeError, match="Simulated select failure"):
-        get_client(1)
+        get_client(user_ids["worker"], 1)
 
     assert connections[0].closed is True
 
 
 def test_get_clients_returns_empty_list(
     postgres_cursor_with_clients,
+    user_ids,
     connect_to_test_postgres,
     monkeypatch
 ):
@@ -1066,7 +1082,7 @@ def test_get_clients_returns_empty_list(
         get_test_connection
     )
 
-    clients = get_clients()
+    clients = get_clients(user_ids["worker"])
 
     assert clients == []
 
@@ -1103,7 +1119,7 @@ def test_get_clients_returns_clients_in_name_order(
 
     # Clients are shared: every client is listed, whoever created it.
 
-    clients = get_clients()
+    clients = get_clients(user_ids["worker"])
 
     assert isinstance(clients, list)
     assert len(clients) == 2
@@ -1149,7 +1165,7 @@ def test_get_clients_excludes_archived_clients(
         ("Aino", "Aalto", user_ids["worker"])
     )
 
-    clients = get_clients()
+    clients = get_clients(user_ids["worker"])
 
     assert len(clients) == 1
     assert clients[0]["first_name"] == "Hilma"
@@ -1188,12 +1204,17 @@ def test_get_clients_closes_connection_on_error(monkeypatch):
     )
 
     monkeypatch.setattr(
+        "carelog.services.clients.get_active_user",
+        fake_active_user
+    )
+
+    monkeypatch.setattr(
         "carelog.services.clients.select_clients",
         select_then_fail
     )
 
     with pytest.raises(RuntimeError, match="Simulated select failure"):
-        get_clients()
+        get_clients(1)
 
     assert connection.test_cursor.closed is True
     assert connection.closed is True
@@ -1270,7 +1291,7 @@ def test_update_client_changes_city(
     client_id = cursor.fetchone()[0]
 
     updated = update_client(
-        user_ids["worker"],
+        user_ids["admin"],
         client_id,
         {"city": "  Helsinki  "}
     )
@@ -1324,7 +1345,7 @@ def test_update_client_clears_phone(
     client_id = cursor.fetchone()[0]
 
     updated = update_client(
-        user_ids["worker"],
+        user_ids["admin"],
         client_id,
         {"phone": None}
     )
@@ -1363,7 +1384,7 @@ def test_update_client_returns_false_if_not_found(
     )
 
     updated = update_client(
-        user_ids["worker"],
+        user_ids["admin"],
         999999,
         {"city": "Tampere"}
     )
@@ -1407,7 +1428,7 @@ def test_update_client_rejects_archived_client(
     client_id = cursor.fetchone()[0]
 
     updated = update_client(
-        user_ids["worker"],
+        user_ids["admin"],
         client_id,
         {"city": "Tampere"}
     )
@@ -1463,7 +1484,7 @@ def test_update_client_rolls_back_on_error(
     client_id = cursor.fetchone()[0]
 
     with pytest.raises(RuntimeError, match="Simulated update failure"):
-        update_client(user_ids["worker"], client_id, {"city": "Helsinki"})
+        update_client(user_ids["admin"], client_id, {"city": "Helsinki"})
 
     cursor.execute(
         """
@@ -1535,7 +1556,7 @@ def test_archive_client_sets_archived_at(
 
     client_id = cursor.fetchone()[0]
 
-    archived = archive_client(user_ids["worker"], client_id)
+    archived = archive_client(user_ids["admin"], client_id)
 
     assert archived is True
 
@@ -1574,7 +1595,7 @@ def test_archive_client_returns_false_if_not_found(
         get_test_connection
     )
 
-    archived = archive_client(user_ids["worker"], 999999)
+    archived = archive_client(user_ids["admin"], 999999)
 
     assert archived is False
 
@@ -1609,7 +1630,7 @@ def test_archive_client_returns_false_if_already_archived(
 
     client_id = cursor.fetchone()[0]
 
-    first_result = archive_client(user_ids["worker"], client_id)
+    first_result = archive_client(user_ids["admin"], client_id)
 
     cursor.execute(
         """
@@ -1622,7 +1643,7 @@ def test_archive_client_returns_false_if_already_archived(
 
     original_time = cursor.fetchone()[0]
 
-    second_result = archive_client(user_ids["worker"], client_id)
+    second_result = archive_client(user_ids["admin"], client_id)
 
     cursor.execute(
         """
@@ -1691,7 +1712,7 @@ def test_archive_client_rolls_back_on_error(
         RuntimeError,
         match="Simulated archive failure"
     ):
-        archive_client(user_ids["worker"], client_id)
+        archive_client(user_ids["admin"], client_id)
 
     cursor.execute(
         """
@@ -1775,22 +1796,30 @@ def test_client_saves_creator_and_latest_editor(
 
     worker_id = user_ids["worker"]
     admin_id = user_ids["admin"]
-    other_worker_id = user_ids["other_worker"]
 
     def get_authors(client_id):
-        client = get_client(client_id)
+        client = get_client(worker_id, client_id)
         return client["created_by_user_id"], client["updated_by_user_id"]
 
-    # The creator is not an owner: another user may change the client,
-    # and the creator stays the same.
-    client_id = add_client(worker_id, "Hilma", "Virtanen")
-    assert get_authors(client_id) == (worker_id, None)
+    client_id = add_client(admin_id, "Hilma", "Virtanen")
+    assert get_authors(client_id) == (admin_id, None)
+    original = get_client(worker_id, client_id)
+
+    with pytest.raises(PermissionError, match="Only an admin can update clients"):
+        update_client(worker_id, client_id, {"city": "Tampere"})
+    assert get_client(worker_id, client_id) == original
+
+    with pytest.raises(PermissionError, match="Only an admin can archive clients"):
+        archive_client(worker_id, client_id)
+    assert get_client(worker_id, client_id) == original
 
     assert update_client(admin_id, client_id, {"city": "Tampere"}) is True
-    assert get_authors(client_id) == (worker_id, admin_id)
+    assert get_client(worker_id, client_id)["city"] == "Tampere"
+    assert get_authors(client_id) == (admin_id, admin_id)
 
-    assert archive_client(other_worker_id, client_id) is True
-    assert get_authors(client_id) == (worker_id, other_worker_id)
+    assert archive_client(admin_id, client_id) is True
+    assert get_client(worker_id, client_id)["archived_at"] is not None
+    assert get_authors(client_id) == (admin_id, admin_id)
 
 
 def test_client_writes_reject_missing_and_inactive_users(
@@ -1812,7 +1841,7 @@ def test_client_writes_reject_missing_and_inactive_users(
         get_test_connection
     )
 
-    client_id = add_client(user_ids["worker"], "Hilma", "Virtanen")
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
     inactive_id = user_ids["inactive"]
     missing_id = user_ids["admin"] + user_ids["worker"] + 1000
 
@@ -1831,3 +1860,65 @@ def test_client_writes_reject_missing_and_inactive_users(
     )
 
     assert cursor.fetchall() == [(client_id, None, None, None)]
+
+
+# AUTHORIZATION TESTS
+
+
+def test_add_client_rejects_worker(
+    postgres_cursor_with_clients,
+    user_ids,
+    connect_to_test_postgres,
+    monkeypatch
+):
+    # Regression test: only an admin may add clients (API contract v1.1)
+    cursor = postgres_cursor_with_clients
+
+    cursor.execute("SELECT current_database()")
+    database = cursor.fetchone()[0]
+
+    def get_test_connection():
+        return connect_to_test_postgres(database=database)
+
+    monkeypatch.setattr(
+        "carelog.services.clients.get_postgres_connection",
+        get_test_connection
+    )
+
+    for worker_id in (user_ids["worker"], user_ids["other_worker"]):
+        with pytest.raises(PermissionError, match="Only an admin can add clients"):
+            add_client(worker_id, "Hilma", "Virtanen")
+
+    # Nothing was saved
+    cursor.execute("SELECT COUNT(*) FROM clients")
+
+    assert cursor.fetchone()[0] == 0
+
+
+def test_add_client_saves_admin_as_creator(
+    postgres_cursor_with_clients,
+    user_ids,
+    connect_to_test_postgres,
+    monkeypatch
+):
+    cursor = postgres_cursor_with_clients
+
+    cursor.execute("SELECT current_database()")
+    database = cursor.fetchone()[0]
+
+    def get_test_connection():
+        return connect_to_test_postgres(database=database)
+
+    monkeypatch.setattr(
+        "carelog.services.clients.get_postgres_connection",
+        get_test_connection
+    )
+
+    client_id = add_client(user_ids["admin"], "Hilma", "Virtanen")
+
+    cursor.execute(
+        "SELECT created_by_user_id, updated_by_user_id FROM clients WHERE id = %s",
+        (client_id,)
+    )
+
+    assert cursor.fetchone() == (user_ids["admin"], None)

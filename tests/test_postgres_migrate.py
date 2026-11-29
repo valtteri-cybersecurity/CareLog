@@ -1,9 +1,11 @@
 from datetime import datetime
+from unittest.mock import Mock
 
 import pytest
 from psycopg import pq
 
 from carelog.database import postgres_migrate
+from carelog.database.repositories.select_visit_note_history import select_visit_note_history
 from carelog.database.postgres_migrations import (
     v001_users,
     v002_clients,
@@ -25,11 +27,12 @@ from tests.postgres_helpers import (
     insert_service,
     insert_user,
     insert_visit,
+    set_actor,
     table_exists,
 )
 
 
-EXPECTED_VERSIONS = set(range(1, 15))
+EXPECTED_VERSIONS = set(range(1, 16))
 
 # The versions before user tracking (v014)
 VERSIONS_UNTIL_V013 = set(range(1, 14))
@@ -87,6 +90,37 @@ def test_run_migrations_requires_password():
         postgres_migrate.run_postgres_migrations(password="")
 
 
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("CHECK (role = 'ADMIN')", "role='ADMIN'"),
+        ("CHECK (role = 'ad min')", "role='ad min'"),
+        ("""CHECK (role = 'O''Brien " Admin " (::text)')""",
+         """role='O''Brien " Admin " (::text)'"""),
+        (r"CHECK (role = E'O\'Brien Admin')", r"role=E'O\'Brien Admin'"),
+        ('CHECK ("position" > 0)', "position>0"),
+    ],
+)
+def test_normalize_check_condition_preserves_quoted_values(condition, expected):
+    assert postgres_migrate.normalize_check_condition(condition) == expected
+
+
+@pytest.mark.parametrize("role", ["admin", "ADMIN", "ad min"])
+def test_validate_business_constraints_distinguishes_role_literals(role):
+    cursor = Mock()
+    definition = (
+        f"CHECK (((role)::text = ANY ((ARRAY['{role}'::character varying, "
+        "'worker'::character varying])::text[])))"
+    )
+    cursor.fetchall.return_value = [("users", "chk_users_role", True, definition)]
+
+    if role == "admin":
+        postgres_migrate.validate_business_constraints(cursor, {1})
+    else:
+        with pytest.raises(RuntimeError, match=r"Invalid CHECK constraint: users\.chk_users_role"):
+            postgres_migrate.validate_business_constraints(cursor, {1})
+
+
 def test_run_migrations_creates_tables(postgres_cursor, migration_database):
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
 
@@ -119,6 +153,47 @@ def test_run_migrations_can_be_run_twice(postgres_cursor, migration_database):
 
     assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
     postgres_migrate.validate_schema(postgres_cursor, EXPECTED_VERSIONS)
+
+
+def test_validate_table_accepts_full_index(postgres_cursor):
+    v001_users.upgrade(postgres_cursor)
+
+    postgres_migrate.validate_table(postgres_cursor, "users", {1})
+
+
+def test_validate_table_rejects_partial_index(postgres_cursor):
+    v001_users.upgrade(postgres_cursor)
+    postgres_cursor.execute("DROP INDEX uq_users_email")
+    postgres_cursor.execute(
+        "CREATE UNIQUE INDEX uq_users_email ON users (lower(email)) WHERE is_active"
+    )
+
+    with pytest.raises(RuntimeError, match=r"Unexpected partial index: users\.uq_users_email"):
+        postgres_migrate.validate_table(postgres_cursor, "users", {1})
+
+
+def test_validate_table_reports_first_schema_error(postgres_cursor):
+    cursor = postgres_cursor
+    v001_users.upgrade(cursor)
+    cursor.execute("ALTER TABLE users ADD COLUMN extra TEXT")
+    cursor.execute("ALTER TABLE users DROP CONSTRAINT users_pkey")
+    cursor.execute("DROP INDEX uq_users_email")
+    cursor.execute(
+        "CREATE UNIQUE INDEX uq_users_email ON users (lower(email)) WHERE is_active"
+    )
+
+    with pytest.raises(RuntimeError, match="Invalid columns in table: users"):
+        postgres_migrate.validate_table(cursor, "users", {1})
+
+    cursor.execute("ALTER TABLE users DROP COLUMN extra")
+
+    with pytest.raises(RuntimeError, match="Invalid primary key in table: users"):
+        postgres_migrate.validate_table(cursor, "users", {1})
+
+    cursor.execute("ALTER TABLE users ADD PRIMARY KEY (id)")
+
+    with pytest.raises(RuntimeError, match=r"Unexpected partial index: users\.uq_users_email"):
+        postgres_migrate.validate_table(cursor, "users", {1})
 
 
 def test_run_migrations_creates_correct_columns(postgres_cursor, migration_database):
@@ -539,7 +614,7 @@ def test_upgrade_from_v013_database(postgres_cursor, migration_database):
     # Users may exist already. v014 does not change the users table.
     user_id = insert_user(postgres_cursor)
 
-    # The first run adds only v014, the second run changes nothing.
+    # The first run adds v014 and v015, the second run changes nothing.
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
 
@@ -555,6 +630,53 @@ def test_upgrade_from_v013_database(postgres_cursor, migration_database):
     )
 
     assert postgres_cursor.fetchone() == (user_id, user_id, None)
+
+
+def test_v015_preserves_legacy_history_and_reads_it_in_edit_order(
+    postgres_cursor, migration_database, connect_to_test_postgres
+):
+    cursor = postgres_cursor
+    with cursor.connection.transaction():
+        build_database_until(cursor, 14)
+    worker_id = insert_user(cursor)
+    admin_id = insert_user(cursor, "admin.test@example.com", "admin")
+    visit_id = insert_visit(cursor, worker_id)
+    cursor.execute(
+        "INSERT INTO visit_notes (visit_id, content, created_by_user_id) "
+        "VALUES (%s, 'Original', %s) RETURNING id",
+        (visit_id, worker_id),
+    )
+    note_id = cursor.fetchone()[0]
+    update_note = "UPDATE visit_notes SET content = %s WHERE id = %s"
+
+    # The v014 trigger timestamps the second edit with the older
+    # transaction's start time, even though the first edit commits first.
+    with connect_to_test_postgres(database=migration_database) as early_connection:
+        with early_connection.cursor() as early_cursor:
+            set_actor(early_cursor, worker_id)
+            with cursor.connection.transaction():
+                set_actor(cursor, admin_id)
+                cursor.execute(update_note, ("First edit", note_id))
+            early_cursor.execute(update_note, ("Second edit", note_id))
+
+    read_history = "SELECT * FROM visit_note_history WHERE note_id = %s ORDER BY id"
+    cursor.execute(read_history, (note_id,))
+    original_rows = cursor.fetchall()
+    assert len(original_rows) == 2
+
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(cursor) == EXPECTED_VERSIONS
+    cursor.execute(read_history, (note_id,))
+    assert cursor.fetchall() == original_rows
+
+    first, second = select_visit_note_history(cursor, note_id, worker_id)
+    assert first["id"] < second["id"]
+    assert first["edited_at"] > second["edited_at"]
+    assert first["new_content"] == second["old_content"] == "First edit"
+    assert second["new_content"] == "Second edit"
+    assert first["edited_by_user_id"] == admin_id
+    assert second["edited_by_user_id"] == worker_id
 
 
 def test_v014_stops_when_records_have_unknown_creator(postgres_cursor, migration_database):
@@ -600,7 +722,7 @@ def test_v014_stops_when_records_have_unknown_creator(postgres_cursor, migration
 
 def test_run_migrations_rejects_unknown_version(postgres_cursor, migration_database):
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
-    postgres_migrate.record_migration(postgres_cursor, 15)
+    postgres_migrate.record_migration(postgres_cursor, max(EXPECTED_VERSIONS) + 1)
 
     with pytest.raises(RuntimeError, match="Unknown migration versions"):
         postgres_migrate.run_postgres_migrations(migration_database, password="test-only")

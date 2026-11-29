@@ -18,7 +18,9 @@ from carelog.database.repositories.update_visit import (
     ALLOWED_FIELDS,
     update_visit_record,
 )
+from carelog.services.price_validation import validate_price
 from carelog.services.trips import validate_distance_km
+from carelog.services.text_validation import reject_null_character
 from carelog.services.user_validation import (
     get_active_user,
     get_owner_filter,
@@ -62,6 +64,8 @@ def validate_description(description: str | None) -> str | None:
     if not isinstance(description, str):
         raise ValueError("Description must be a string")
 
+    reject_null_character(description, "Description")
+
     description = description.strip()
 
     if not description:
@@ -73,34 +77,6 @@ def validate_description(description: str | None) -> str | None:
         raise ValueError("Description is too long")
 
     return description
-
-
-def validate_price(price: Decimal | int | float | None) -> Decimal | None:
-
-    if price is None:
-        return None
-
-    if isinstance(price, bool):
-        raise ValueError("Price must be a number")
-
-    if not isinstance(price, (int, float, Decimal)):
-        raise ValueError("Price must be a number")
-
-    price = Decimal(str(price))
-
-    if not price.is_finite():
-        raise ValueError("Price must be finite")
-
-    if price < 0:
-        raise ValueError("Price cannot be negative")
-
-    if price > Decimal("99999999.99"):
-        raise ValueError("Price exceeds database limit")
-
-    if price != price.quantize(Decimal("0.01")):
-        raise ValueError("Price cannot exceed two decimal places")
-
-    return price
 
 
 def validate_optional_note(note: str | None) -> str | None:
@@ -807,23 +783,7 @@ def resolve_planned_schedule(visit: dict, changes: dict) -> tuple:
     return planned_week, planned_date, planned_at
 
 
-def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
-
-    # A worker may update only their own visits. The worker of a visit is
-    # not one of ALLOWED_FIELDS: change_visit_worker() changes it.
-
-    # Actor validation. The user is checked in the database below, in the
-    # same transaction as the rest of the operation.
-
-    validate_user_id(actor_user_id)
-
-    # Visit ID validation
-
-    if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
-
-    if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+def _validate_visit_changes(changes: dict) -> dict:
 
     # Changes validation
     # Client, status and completed fields cannot be changed here.
@@ -879,7 +839,10 @@ def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
             changes["description"]
         )
 
-    # Schedule value validation
+    return validated_changes
+
+
+def _validate_visit_schedule_changes(changes: dict) -> None:
     # None clears a value. How the values fit together is checked
     # against the stored visit below.
 
@@ -910,6 +873,22 @@ def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
 
             if planned_at.tzinfo is None or planned_at.utcoffset() is None:
                 raise ValueError("Planned time must include a time zone")
+
+
+def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
+
+    # A worker may update only their own visits. The worker of a visit is
+    # not one of ALLOWED_FIELDS: change_visit_worker() changes it.
+    validate_user_id(actor_user_id)
+
+    if type(visit_id) is not int:
+        raise ValueError("Visit ID must be an integer")
+
+    if visit_id <= 0:
+        raise ValueError("Visit ID must be positive")
+
+    validated_changes = _validate_visit_changes(changes)
+    _validate_visit_schedule_changes(changes)
 
     schedule_changed = False
 
@@ -996,9 +975,8 @@ def complete_visit(
     note: str | None = None
 ) -> bool:
 
-    # Marks a planned visit as completed. Values that are not given are
-    # taken from the plan, so complete_visit(visit_id) is enough when the
-    # plan is detailed enough. The plan and the worker are never changed.
+    # Marks a planned visit as completed. The plan provides a default
+    # calendar day only. Missing actual times and duration stay unknown.
     # A worker may complete only their own visits.
 
     # Actor validation. The user is checked in the database below, in the
@@ -1038,8 +1016,7 @@ def complete_visit(
         actor = get_active_user(cursor, actor_user_id)
         owner_user_id = get_owner_filter(actor, None)
 
-        # The visit is read and locked before the default values are
-        # taken from the plan, so they come from the current plan.
+        # Lock the visit so its status and worker stay fixed until commit.
         # Another worker's visit is not found.
         visit = select_visit(
             cursor,
@@ -1054,70 +1031,22 @@ def complete_visit(
         if visit["status"] != "planned":
             raise ValueError("Only planned visits can be completed")
 
-        planned_at = visit["planned_at"]
-        planned_local_date = None
-
-        if planned_at is not None:
-            # planned_at is stored in UTC without time zone
-            planned_local_date = planned_at.replace(tzinfo=timezone.utc)
-            planned_local_date = planned_local_date.astimezone(LOCAL_TIMEZONE).date()
-
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        today = datetime.now(LOCAL_TIMEZONE).date()
-
         # Default day: the planned day, then the day of the planned time,
         # and for a visit planned only for a week, today.
 
         if completed_date is None:
+            today = datetime.now(LOCAL_TIMEZONE).date()
 
             if visit["planned_date"] is not None:
                 completed_date = visit["planned_date"]
-            elif planned_local_date is not None:
-                completed_date = planned_local_date
+            elif visit["planned_at"] is not None:
+                planned_at = visit["planned_at"].replace(tzinfo=timezone.utc)
+                completed_date = planned_at.astimezone(LOCAL_TIMEZONE).date()
             else:
                 completed_date = today
 
             if completed_date > today:
                 raise ValueError("Completed date cannot be in the future")
-
-        # Default duration: the planned duration, unless the user gave
-        # both times, because then the duration comes from them.
-
-        if duration_minutes is None and ended_at is None:
-            duration_minutes = visit["planned_duration_minutes"]
-
-        # Default start time: the planned time, but only if it is on the
-        # completed day and has already passed. A planned time is never
-        # moved to another day. A planned time that has not come yet is
-        # not used, because the visit was done earlier than planned.
-
-        start_from_plan = False
-
-        if started_at is None and planned_at is not None:
-
-            if planned_local_date == completed_date and planned_at <= now:
-                started_at = planned_at
-                start_from_plan = True
-
-        # End time from the start time and the accepted duration, so the
-        # times and the duration always match.
-
-        if started_at is not None and ended_at is None:
-
-            if duration_minutes is not None:
-                ended_at = started_at + timedelta(minutes=duration_minutes)
-
-                if ended_at > now:
-
-                    if start_from_plan:
-                        # The visit ended before the planned end time, so
-                        # the planned times are not the actual ones. Only
-                        # the day and the duration are saved.
-                        started_at = None
-                        ended_at = None
-
-                    else:
-                        raise ValueError("End time cannot be in the future")
 
         completed = complete_visit_record(
             cursor,

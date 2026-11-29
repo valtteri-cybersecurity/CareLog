@@ -412,6 +412,54 @@ def test_check_app_permissions_rejects_excessive_privileges(app_database, grant_
         postgres_permissions.check_app_permissions(cursor, app_user)
 
 
+@pytest.mark.parametrize("view_kind", ["VIEW", "MATERIALIZED VIEW"])
+@pytest.mark.parametrize("grant_to_public", [False, True], ids=["direct", "public"])
+def test_check_app_permissions_rejects_view_grants(app_database, view_kind, grant_to_public):
+    cursor, app_user, _ = app_database
+    postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
+    cursor.execute(f"CREATE {view_kind} public.test_view AS SELECT 1 AS value")
+
+    postgres_permissions.check_app_permissions(cursor, app_user)
+
+    grantee = sql.Identifier(app_user)
+    if grant_to_public:
+        grantee = sql.SQL("PUBLIC")
+    cursor.execute(sql.SQL("GRANT SELECT ON public.test_view TO {}").format(grantee))
+
+    with pytest.raises(RuntimeError, match=r"excessive privilege: SELECT on view public\.test_view"):
+        postgres_permissions.check_app_permissions(cursor, app_user)
+
+
+def test_check_app_permissions_rejects_public_view_column_grant_in_other_schema(app_database):
+    cursor, app_user, _ = app_database
+    postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
+    cursor.execute('CREATE SCHEMA "Test Views"')
+    cursor.execute('CREATE VIEW "Test Views".test_view AS SELECT 1 AS value')
+    cursor.execute('GRANT USAGE ON SCHEMA "Test Views" TO PUBLIC')
+    cursor.execute('GRANT SELECT (value) ON "Test Views".test_view TO PUBLIC')
+
+    with pytest.raises(RuntimeError, match=r"excessive privilege: SELECT on view Test Views\.test_view"):
+        postgres_permissions.check_app_permissions(cursor, app_user)
+
+
+def test_check_app_permissions_rejects_inherited_view_grant(app_database):
+    cursor, app_user, _ = app_database
+    postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
+    reader = sql.Identifier(f"{app_user}_reader")
+    with cursor.connection.transaction(force_rollback=True):
+        cursor.execute(sql.SQL("CREATE ROLE {}").format(reader))
+        cursor.execute("CREATE VIEW public.test_view AS SELECT 1 AS value")
+        cursor.execute(sql.SQL("GRANT SELECT ON public.test_view TO {}").format(reader))
+        cursor.execute(sql.SQL("GRANT {} TO {}").format(reader, sql.Identifier(app_user)))
+        cursor.execute(
+            "SELECT has_table_privilege(%s, 'public.test_view', 'SELECT')", (app_user,)
+        )
+        assert cursor.fetchone() == (True,)
+
+        with pytest.raises(RuntimeError, match="is a member of another role"):
+            postgres_permissions.check_app_permissions(cursor, app_user)
+
+
 @pytest.mark.parametrize(
     ("default_sql", "message"),
     [
@@ -629,7 +677,7 @@ def test_app_account_can_run_services(app_database, app_users, monkeypatch):
     # privileges.
     # The user check of the services reads users with the application
     # account, and the creator and the latest editor are saved.
-    client_id = add_client(worker_id, "Hilma", "Testi")
+    client_id = add_client(admin_id, "Hilma", "Testi")
     assert update_client(admin_id, client_id, {"city": "Tampere"})
 
     service_id = add_service(admin_id, "Kauppa-asiointi", default_hourly_rate=Decimal("30.00"))
@@ -693,7 +741,7 @@ def test_app_account_can_run_services(app_database, app_users, monkeypatch):
         "SELECT created_by_user_id, updated_by_user_id FROM clients WHERE id = %s",
         (client_id,)
     )
-    assert cursor.fetchone() == (worker_id, admin_id)
+    assert cursor.fetchone() == (admin_id, admin_id)
 
     cursor.execute(
         "SELECT created_by_user_id, updated_by_user_id FROM services WHERE id = %s",
