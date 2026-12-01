@@ -1,0 +1,23 @@
+# Service layer exceptions.
+#
+# These exceptions describe business and authorization failures without
+# any knowledge of HTTP or FastAPI. The API layer converts them into
+# HTTP responses in its exception handlers.
+#
+# Each exception inherits a built-in exception, so existing code and
+# tests that catch ValueError or PermissionError keep working.
+
+
+# Raised when a user ID does not match any user in the users table.
+class UserNotFoundError(ValueError):
+    pass
+
+
+# Raised when the user exists but has been deactivated (is_active is false).
+class InactiveUserError(PermissionError):
+    pass
+
+
+# Raised when the user's role is not one of the allowed roles (ALLOWED_ROLES).
+class InvalidUserRoleError(PermissionError):
+    pass
