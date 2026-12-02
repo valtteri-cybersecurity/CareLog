@@ -1,6 +1,11 @@
 from psycopg import Cursor
 
 from carelog.database.repositories.select_user import select_user
+from carelog.services.exceptions import (
+    InactiveUserError,
+    InvalidUserRoleError,
+    UserNotFoundError,
+)
 
 
 # The roles of the users table (CHECK constraint chk_users_role)
@@ -32,14 +37,18 @@ def get_active_user(cursor: Cursor, actor_user_id: int) -> dict:
 
     user = select_user(cursor, actor_user_id)
 
+    # Each failure has its own exception class, so the API layer can map
+    # it to the right HTTP status without reading the message. The
+    # messages stay the same, because tests and logs rely on them.
+
     if user is None:
-        raise ValueError("User not found")
+        raise UserNotFoundError("User not found")
 
     if not user["is_active"]:
-        raise PermissionError("User is not active")
+        raise InactiveUserError("User is not active")
 
     if user["role"] not in ALLOWED_ROLES:
-        raise PermissionError("User role is not allowed")
+        raise InvalidUserRoleError("User role is not allowed")
 
     return user
 

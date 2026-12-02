@@ -1,0 +1,51 @@
+# HTTP error handling for the API layer.
+#
+# The service layer raises its own exception classes without knowing
+# anything about HTTP. The handlers below turn them into HTTP responses.
+# Responses never contain user data or internal error messages; only
+# the exception class name is written to the server log.
+
+import logging
+
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+
+from carelog.services.exceptions import (
+    InactiveUserError,
+    InvalidUserRoleError,
+    UserNotFoundError,
+)
+
+# Logger named after this module (carelog.api.errors).
+logger = logging.getLogger(__name__)
+
+
+# The actor user ID does not match any user, so the caller is not
+# a known user. 401 tells the client that authentication is needed.
+# TODO: add a WWW-Authenticate header when real authentication exists.
+async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JSONResponse:
+    logger.warning("Request rejected: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": "Authentication required"},
+    )
+
+
+# The user is known but may not use the API: the account is inactive
+# or the role is not allowed. Both get the same answer, so the client
+# cannot learn which one it was.
+async def forbidden_handler(request: Request, exc: PermissionError) -> JSONResponse:
+    logger.warning("Request rejected: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN,
+        content={"detail": "Forbidden"},
+    )
+
+
+# Connects each service exception to its handler. Only our own classes
+# are registered, never the built-in ValueError or PermissionError, so
+# unrelated errors still become a plain 500 without details.
+def register_exception_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(InactiveUserError, forbidden_handler)
+    app.add_exception_handler(InvalidUserRoleError, forbidden_handler)
+    app.add_exception_handler(UserNotFoundError, user_not_found_handler)
