@@ -14,6 +14,8 @@ from carelog.services.exceptions import (
     InactiveUserError,
     InvalidUserRoleError,
     UserNotFoundError,
+    AdminRequiredError,
+    InputValidationError
 )
 
 # Logger named after this module (carelog.api.errors).
@@ -23,7 +25,7 @@ logger = logging.getLogger(__name__)
 # The actor user ID does not match any user, so the caller is not
 # a known user. 401 tells the client that authentication is needed.
 # TODO: add a WWW-Authenticate header when real authentication exists.
-async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JSONResponse:
+async def user_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Request rejected: %s", type(exc).__name__)
     return JSONResponse(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -34,11 +36,20 @@ async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JS
 # The user is known but may not use the API: the account is inactive
 # or the role is not allowed. Both get the same answer, so the client
 # cannot learn which one it was.
-async def forbidden_handler(request: Request, exc: PermissionError) -> JSONResponse:
+async def forbidden_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Request rejected: %s", type(exc).__name__)
     return JSONResponse(
         status_code=status.HTTP_403_FORBIDDEN,
         content={"detail": "Forbidden"},
+    )
+
+
+# Converts service-layer input validation errors into HTTP 422 responses.
+async def input_validation_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Request rejected: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={"detail": "Invalid input"},
     )
 
 
@@ -49,3 +60,5 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(InactiveUserError, forbidden_handler)
     app.add_exception_handler(InvalidUserRoleError, forbidden_handler)
     app.add_exception_handler(UserNotFoundError, user_not_found_handler)
+    app.add_exception_handler(AdminRequiredError, forbidden_handler)
+    app.add_exception_handler(InputValidationError, input_validation_handler)

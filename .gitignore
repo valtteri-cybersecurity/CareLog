@@ -10,6 +10,6 @@ __pycache__/
 exports/
 outputs/
 CLAUDE.md
-
+docs/
 CLAUDE.local.md
 .claude/settings.local.json
