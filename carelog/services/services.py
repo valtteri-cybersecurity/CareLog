@@ -11,6 +11,7 @@ from carelog.database.repositories.update_service import (
 from carelog.services.price_validation import validate_price
 from carelog.services.user_validation import get_active_user, is_admin, validate_user_id
 from carelog.services.text_validation import reject_null_character
+from carelog.services.exceptions import InputValidationError, AdminRequiredError
 
 
 def add_service(
@@ -28,24 +29,24 @@ def add_service(
     # Name validation
 
     if not isinstance(name, str):
-        raise ValueError("Service name must be a string")
+        raise InputValidationError("Service name must be a string")
 
     reject_null_character(name, "Service name")
 
     name = name.strip()
 
     if not name:
-        raise ValueError("Service name cannot be empty")
+        raise InputValidationError("Service name cannot be empty")
 
     if len(name) > 150:
-        raise ValueError("Service name cannot exceed 150 characters")
+        raise InputValidationError("Service name cannot exceed 150 characters")
 
     # Description validation
 
     if description is not None:
 
         if not isinstance(description, str):
-            raise ValueError("Description must be a string")
+            raise InputValidationError("Description must be a string")
 
         reject_null_character(description, "Description")
 
@@ -57,7 +58,7 @@ def add_service(
         # CareLog's own upper limit, 65535 bytes. A PostgreSQL TEXT
         # column itself has no practical size limit.
         elif len(description.encode("utf-8")) > 65535:
-            raise ValueError("Description is too long")
+            raise InputValidationError("Description is too long")
 
     # Hourly rate validation
 
@@ -72,7 +73,11 @@ def add_service(
         connection = get_postgres_connection()
         cursor = connection.cursor()
 
-        get_active_user(cursor, actor_user_id)
+        actor = get_active_user(cursor, actor_user_id)
+
+        if not is_admin(actor):
+            raise AdminRequiredError("Only an admin can create services")
+        
 
         service_id = insert_service(
             cursor,
