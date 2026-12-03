@@ -1,14 +1,9 @@
 import pytest
 
 from fastapi import status
-from fastapi.testclient import TestClient
 
-from carelog.api.main import app
-from carelog.api.dependencies import get_current_user_id
 from carelog.services.clients import add_client
 
-
-client = TestClient(app)
 
 CLIENTS_URL = "/api/v1/clients"
 
@@ -24,51 +19,33 @@ EXPECTED_CLIENT_FIELDS = {
 }
 
 
-@pytest.fixture
-def api_database(
-    migrated_cursor,
-    connect_to_test_postgres,
-    monkeypatch
-):
-    migrated_cursor.execute("SELECT current_database()")
-    database = migrated_cursor.fetchone()[0]
+def test_health_endpoint(api_client) -> None:
+    response = api_client.get("/health")
 
-    def get_test_connection():
-        return connect_to_test_postgres(database=database)
-
-    monkeypatch.setattr(
-        "carelog.services.clients.get_postgres_connection",
-        get_test_connection
-    )
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {"status": "ok"}
 
 
 @pytest.mark.parametrize("role", ["admin", "worker"])
 def test_list_clients_success(
-    api_database,
+    api_client,
+    as_user,
+    clients_api_database,
     user_ids,
-    monkeypatch,
-    role
-):
+    role,
+) -> None:
     # Arrange
 
     client_id = add_client(
         user_ids["admin"],
         "Matti",
-        "Virtanen"
-    )
-
-    def override_current_user_id():
-        return user_ids[role]
-
-    monkeypatch.setitem(
-        app.dependency_overrides,
-        get_current_user_id,
-        override_current_user_id
+        "Virtanen",
     )
 
     # Act
 
-    response = client.get(CLIENTS_URL)
+    with as_user(user_ids[role]):
+        response = api_client.get(CLIENTS_URL)
 
     # Assert
 
@@ -87,42 +64,30 @@ def test_list_clients_success(
 
 
 def test_list_clients_empty(
-    api_database,
+    api_client,
+    as_user,
+    clients_api_database,
     user_ids,
-    monkeypatch
-):
-    def override_current_user_id():
-        return user_ids["admin"]
+) -> None:
 
-    monkeypatch.setitem(
-        app.dependency_overrides,
-        get_current_user_id,
-        override_current_user_id
-    )
-
-    response = client.get(CLIENTS_URL)
+    with as_user(user_ids["admin"]):
+        response = api_client.get(CLIENTS_URL)
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json() == []
 
 
 def test_list_clients_unknown_user(
-    api_database,
+    api_client,
+    as_user,
+    clients_api_database,
     user_ids,
-    monkeypatch
-):
+) -> None:
+
     unknown_user_id = max(user_ids.values()) + 1
 
-    def override_current_user_id():
-        return unknown_user_id
-
-    monkeypatch.setitem(
-        app.dependency_overrides,
-        get_current_user_id,
-        override_current_user_id
-    )
-
-    response = client.get(CLIENTS_URL)
+    with as_user(unknown_user_id):
+        response = api_client.get(CLIENTS_URL)
 
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
     assert response.json() == {
@@ -131,30 +96,27 @@ def test_list_clients_unknown_user(
 
 
 def test_list_clients_inactive_user(
-    api_database,
+    api_client,
+    as_user,
+    clients_api_database,
     user_ids,
-    monkeypatch
-):
-    def override_current_user_id():
-        return user_ids["inactive"]
+) -> None:
 
-    monkeypatch.setitem(
-        app.dependency_overrides,
-        get_current_user_id,
-        override_current_user_id
-    )
-
-    response = client.get(CLIENTS_URL)
+    with as_user(user_ids["inactive"]):
+        response = api_client.get(CLIENTS_URL)
 
     assert response.status_code == status.HTTP_403_FORBIDDEN
     assert response.json() == {"detail": "Forbidden"}
 
 
-def test_list_clients_unauthenticated(monkeypatch):
+def test_list_clients_unauthenticated(
+    api_client,
+    monkeypatch,
+) -> None:
 
     monkeypatch.setattr(
         "carelog.api.dependencies.dotenv_values",
-        lambda path: {}
+        lambda path: {},
     )
 
     def unexpected_service_call(*args, **kwargs):
@@ -162,10 +124,10 @@ def test_list_clients_unauthenticated(monkeypatch):
 
     monkeypatch.setattr(
         "carelog.api.v1.routers.clients.get_clients",
-        unexpected_service_call
+        unexpected_service_call,
     )
 
-    response = client.get(CLIENTS_URL)
+    response = api_client.get(CLIENTS_URL)
 
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
     assert response.json() == {
@@ -174,23 +136,17 @@ def test_list_clients_unauthenticated(monkeypatch):
 
 
 def test_list_clients_actor_id_cannot_be_overridden(
-    api_database,
+    api_client,
+    as_user,
+    clients_api_database,
     user_ids,
-    monkeypatch
-):
-    def override_current_user_id():
-        return user_ids["inactive"]
+) -> None:
 
-    monkeypatch.setitem(
-        app.dependency_overrides,
-        get_current_user_id,
-        override_current_user_id
-    )
-
-    response = client.get(
-        CLIENTS_URL,
-        params={"actor_user_id": user_ids["admin"]}
-    )
+    with as_user(user_ids["inactive"]):
+        response = api_client.get(
+            CLIENTS_URL,
+            params={"actor_user_id": user_ids["admin"]},
+        )
 
     assert response.status_code == status.HTTP_403_FORBIDDEN
     assert response.json() == {"detail": "Forbidden"}
