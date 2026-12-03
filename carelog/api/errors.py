@@ -6,9 +6,13 @@
 # the exception class name is written to the server log.
 
 import logging
+from typing import Literal
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+from pydantic import BaseModel
 
 from carelog.services.exceptions import (
     InactiveUserError,
@@ -44,7 +48,11 @@ async def forbidden_handler(request: Request, exc: Exception) -> JSONResponse:
     )
 
 
-# Converts service-layer input validation errors into HTTP 422 responses.
+class InvalidInputResponse(BaseModel):
+    detail: Literal["Invalid input"]
+
+
+# Request and service validation errors share the same public response.
 async def input_validation_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Request rejected: %s", type(exc).__name__)
     return JSONResponse(
@@ -53,12 +61,10 @@ async def input_validation_handler(request: Request, exc: Exception) -> JSONResp
     )
 
 
-# Connects each service exception to its handler. Only our own classes
-# are registered, never the built-in ValueError or PermissionError, so
-# unrelated errors still become a plain 500 without details.
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(InactiveUserError, forbidden_handler)
     app.add_exception_handler(InvalidUserRoleError, forbidden_handler)
     app.add_exception_handler(UserNotFoundError, user_not_found_handler)
     app.add_exception_handler(AdminRequiredError, forbidden_handler)
     app.add_exception_handler(InputValidationError, input_validation_handler)
+    app.add_exception_handler(RequestValidationError, input_validation_handler)
