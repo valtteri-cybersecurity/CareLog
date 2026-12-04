@@ -90,7 +90,7 @@ Every test gets its own copy of a template database, which is migrated once per 
 
 Users have the role `admin` or `worker`. Every service function that reads or writes stored data takes `actor_user_id`, the user who performs the operation, as its first parameter. The role and the active state are always read from the database.
 
-- **Shared data:** clients, services and saved trips belong to the whole business. Every active admin and worker may read them. Only an admin may add, edit or archive clients and change the hourly rate of an existing service. Workers may delete only saved trips they created. Admins may delete any saved trip.
+- **Shared data:** clients, services and saved trips belong to the whole business. Every active admin and worker may read them. Only an admin may add, edit or archive clients, create services and change the hourly rate of an existing service. Workers may delete only saved trips they created. Admins may delete any saved trip.
 - **Private records:** a visit belongs to its worker (`visits.user_id`), and so do its notes and trip legs. An expense has its own worker (`expenses.user_id`), which can differ from the worker of the visit. Mileage belongs to the worker of the visit.
 - **Worker:** sees and changes only their own private records. Another worker's record looks like a missing record.
 - **Admin:** sees and changes every worker's records, can add visits and expenses for other active workers, and can move a planned visit to another worker. The worker of a completed or cancelled visit never changes.
