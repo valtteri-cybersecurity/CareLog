@@ -29,3 +29,8 @@ class AdminRequiredError(PermissionError):
 #Raised when user input fails validation.
 class InputValidationError(ValueError):
     pass
+
+
+# Raised when a record refers to a client that does not exist.
+class ClientNotFoundError(ValueError):
+    pass

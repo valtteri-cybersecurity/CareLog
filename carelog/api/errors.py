@@ -19,7 +19,8 @@ from carelog.services.exceptions import (
     InvalidUserRoleError,
     UserNotFoundError,
     AdminRequiredError,
-    InputValidationError
+    InputValidationError,
+    ClientNotFoundError,
 )
 
 # Logger named after this module (carelog.api.errors).
@@ -74,7 +75,17 @@ async def input_validation_handler(request: Request, exc: Exception) -> JSONResp
     )
 
 
+# The request refers to a client that does not exist.
+async def client_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Request rejected: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_404_NOT_FOUND,
+        content={"detail": "Client not found"},
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(ClientNotFoundError, client_not_found_handler)
     app.add_exception_handler(InactiveUserError, forbidden_handler)
     app.add_exception_handler(InvalidUserRoleError, forbidden_handler)
     app.add_exception_handler(UserNotFoundError, user_not_found_handler)

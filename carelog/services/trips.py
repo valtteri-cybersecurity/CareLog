@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+from psycopg.errors import ForeignKeyViolation
+
 from carelog.database.postgres_connection import get_postgres_connection
 from carelog.database.repositories.delete_trip import delete_trip_record
 from carelog.database.repositories.insert_trip import insert_trip
@@ -11,7 +13,10 @@ from carelog.database.repositories.update_trip import (
 )
 from carelog.services.user_validation import get_active_user, get_owner_filter, validate_user_id
 from carelog.services.text_validation import reject_null_character
-from carelog.services.exceptions import InputValidationError
+from carelog.services.exceptions import ClientNotFoundError, InputValidationError
+
+# The foreign key from trips.client_id to clients.id
+TRIP_CLIENT_CONSTRAINT = "trips_client_id_fkey"
 
 def validate_distance_km(
     distance_km: Decimal | int | float | None
@@ -182,32 +187,32 @@ def add_trip(
     # Start location validation
 
     if not isinstance(start_location, str):
-        raise ValueError("Start location must be a string")
+        raise InputValidationError("Start location must be a string")
 
     reject_null_character(start_location, "Start location")
 
     start_location = start_location.strip()
 
     if not start_location:
-        raise ValueError("Start location cannot be empty")
+        raise InputValidationError("Start location cannot be empty")
 
     if len(start_location) > 255:
-        raise ValueError("Start location cannot exceed 255 characters")
+        raise InputValidationError("Start location cannot exceed 255 characters")
 
     # Destination validation
 
     if not isinstance(destination, str):
-        raise ValueError("Destination must be a string")
+        raise InputValidationError("Destination must be a string")
 
     reject_null_character(destination, "Destination")
 
     destination = destination.strip()
 
     if not destination:
-        raise ValueError("Destination cannot be empty")
+        raise InputValidationError("Destination cannot be empty")
 
     if len(destination) > 255:
-        raise ValueError("Destination cannot exceed 255 characters")
+        raise InputValidationError("Destination cannot exceed 255 characters")
 
     # Distance validation
 
@@ -224,14 +229,22 @@ def add_trip(
 
         get_active_user(cursor, actor_user_id)
 
-        trip_id = insert_trip(
-            cursor,
-            actor_user_id,
-            client_id,
-            start_location,
-            destination,
-            distance_km
-        )
+        try:
+            trip_id = insert_trip(
+                cursor,
+                actor_user_id,
+                client_id,
+                start_location,
+                destination,
+                distance_km
+            )
+        except ForeignKeyViolation as error:
+            # Only a missing client is translated. Every other database
+            # error is passed on unchanged.
+            if error.diag.constraint_name != TRIP_CLIENT_CONSTRAINT:
+                raise
+
+            raise ClientNotFoundError("Client not found") from error
 
         connection.commit()
 
@@ -356,31 +369,31 @@ def update_trip(actor_user_id: int, trip_id: int, changes: dict) -> bool:
         raise ValueError("Changes must be a dictionary")
 
     if not changes:
-        raise ValueError("No fields to update")
+        raise InputValidationError("No fields to update")
 
     validated_changes = {}
 
     for field, value in changes.items():
 
         if field not in ALLOWED_FIELDS:
-            raise ValueError("Invalid trip field")
+            raise InputValidationError("Invalid trip field")
 
         # Start location and destination validation
 
         if field == "start_location" or field == "destination":
 
             if not isinstance(value, str):
-                raise ValueError("Location must be a string")
+                raise InputValidationError("Location must be a string")
 
             reject_null_character(value, "Location")
 
             value = value.strip()
 
             if not value:
-                raise ValueError("Location cannot be empty")
+                raise InputValidationError("Location cannot be empty")
 
             if len(value) > 255:
-                raise ValueError("Location cannot exceed 255 characters")
+                raise InputValidationError("Location cannot exceed 255 characters")
 
             validated_changes[field] = value
             continue
