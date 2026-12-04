@@ -11,7 +11,7 @@ from carelog.database.repositories.update_trip import (
 )
 from carelog.services.user_validation import get_active_user, get_owner_filter, validate_user_id
 from carelog.services.text_validation import reject_null_character
-
+from carelog.services.exceptions import InputValidationError
 
 def validate_distance_km(
     distance_km: Decimal | int | float | None
@@ -21,24 +21,24 @@ def validate_distance_km(
         return None
 
     if isinstance(distance_km, bool):
-        raise ValueError("Distance must be a number")
+        raise InputValidationError("Distance must be a number")
 
     if not isinstance(distance_km, (int, float, Decimal)):
-        raise ValueError("Distance must be a number")
+        raise InputValidationError("Distance must be a number")
 
     distance_km = Decimal(str(distance_km))
 
     if not distance_km.is_finite():
-        raise ValueError("Distance must be finite")
+        raise InputValidationError("Distance must be finite")
 
     if distance_km < 0:
-        raise ValueError("Distance cannot be negative")
+        raise InputValidationError("Distance cannot be negative")
 
     if distance_km > Decimal("99999999.99"):
-        raise ValueError("Distance exceeds database limit")
+        raise InputValidationError("Distance exceeds database limit")
 
     if distance_km != distance_km.quantize(Decimal("0.01")):
-        raise ValueError("Distance cannot exceed two decimal places")
+        raise InputValidationError("Distance cannot exceed two decimal places")
 
     return distance_km
 

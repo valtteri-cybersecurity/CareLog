@@ -21,3 +21,11 @@ class InactiveUserError(PermissionError):
 # Raised when the user's role is not one of the allowed roles (ALLOWED_ROLES).
 class InvalidUserRoleError(PermissionError):
     pass
+
+# Raised when an operation requires administrator privileges.
+class AdminRequiredError(PermissionError):
+    pass
+
+#Raised when user input fails validation.
+class InputValidationError(ValueError):
+    pass

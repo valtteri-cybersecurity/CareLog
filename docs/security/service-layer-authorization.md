@@ -24,14 +24,14 @@ Merkinnät:
 |---|---|---|---|
 | 1 | P2 | `get_client`, `get_clients`, `get_service`, `get_services`, `get_trip`, `get_trips` | Ei käyttäjätarkistusta. Tuntematon tai deaktivoitu käyttäjä olisi voinut lukea asiakas-, palvelu- ja hintatietoja (Broken Function Level Authorization, deny by default puuttui). |
 | 2 | P3 | `user_validation.resolve_owner_id()` | Vertailu `user_id == actor["id"]` tehtiin ennen tyyppivalidointia. Koska Pythonissa `True == 1` ja `2.0 == 2`, virheellinen tunniste hyväksyttiin toimijan omaksi. **Hyödyntämispolkua ei ole:** kaikki kutsujat validoivat `user_id`:n etukäteen, ja tallennettu omistaja oli joka tapauksessa `actor["id"]` (int). Kyse on syvyyssuojauksen aukosta, ei oikeuksien korotuksesta. |
-| 3 | P2, ei korjattu | `update_client`, `archive_client`, `add_service`, `update_service`, `add_trip`, `update_trip`, `delete_trip` | Vaativat vain aktiivisen käyttäjän. Matriisiluonnos ehdottaa Admin-rajausta, mutta sitä ei ole hyväksytty **[H]**. Ks. kohta 14. |
+| 3 | P2, osittain korjattu | `update_client`, `archive_client`, `update_service`, `add_trip`, `update_trip`, `delete_trip` | Vaativat vain aktiivisen käyttäjän. Matriisiluonnos ehdottaa Admin-rajausta, mutta sitä ei ole hyväksytty **[H]**. Ks. kohta 14. `add_service` on sittemmin rajattu vain adminille (commit `5b189a0`). |
 
 ## 3. Käyttöoikeusmalli
 
 | Resurssi | Lukeminen | Kirjoittaminen | Peruste |
 |---|---|---|---|
 | Asiakkaat | Aktiivinen admin ja worker | Lisäys: admin. Muokkaus/arkistointi: aktiivinen käyttäjä | [V] lukeminen ja lisäys. Muokkaus [H] |
-| Palvelut ja hinnat | Aktiivinen admin ja worker | Aktiivinen käyttäjä | [V] lukeminen. Ylläpito [H] |
+| Palvelut ja hinnat | Aktiivinen admin ja worker | Lisäys: vain admin (commit `5b189a0`). Muokkaus: aktiivinen käyttäjä | [V] lukeminen. Lisäys toteutettu. Muokkaus [H] |
 | Tallennetut matkat (`trips`) | Aktiivinen admin ja worker | Aktiivinen käyttäjä | [V] yhteistä dataa. Kirjoitusoikeudet [H] |
 | Käynnit | Worker omat, admin kaikki | Worker omat, admin myös toiselle | [V] |
 | Työntekijän vaihto | – | Vain admin, vain suunniteltu käynti | [V] |
@@ -242,7 +242,7 @@ Katselmoinnin teki erillinen agentti lukuoikeuksin. Se kävi läpi kaikki palvel
 |---|---|---|
 | Asiakkaan muokkaus (`update_client`) | Aktiivinen käyttäjä | Vain admin |
 | Asiakkaan arkistointi (`archive_client`) | Aktiivinen käyttäjä | Vain admin |
-| Palvelun lisäys/muokkaus (`add_service`, `update_service`) | Aktiivinen käyttäjä | Vain admin |
+| Palvelun lisäys/muokkaus (`add_service`, `update_service`) | Lisäys: vain admin (commit `5b189a0`). Muokkaus: aktiivinen käyttäjä | Vain admin |
 | Tuntihinnan muuttaminen | Aktiivinen käyttäjä | Vain admin |
 | Tallennettujen matkojen lisäys/muokkaus/poisto (`add_trip`, `update_trip`, `delete_trip`) | Aktiivinen käyttäjä | Ei määritelty: "Omien matkojen hallinta" viittaa todennäköisesti käyntimatkoihin |
 | Saako worker antaa käynnille oman hinnan (`price`) | Sallittu | Ei määritelty |

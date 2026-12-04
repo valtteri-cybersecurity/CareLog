@@ -6,14 +6,20 @@
 # the exception class name is written to the server log.
 
 import logging
+from typing import Literal
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+from pydantic import BaseModel
 
 from carelog.services.exceptions import (
     InactiveUserError,
     InvalidUserRoleError,
     UserNotFoundError,
+    AdminRequiredError,
+    InputValidationError
 )
 
 # Logger named after this module (carelog.api.errors).
@@ -23,7 +29,7 @@ logger = logging.getLogger(__name__)
 # The actor user ID does not match any user, so the caller is not
 # a known user. 401 tells the client that authentication is needed.
 # TODO: add a WWW-Authenticate header when real authentication exists.
-async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JSONResponse:
+async def user_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Request rejected: %s", type(exc).__name__)
     return JSONResponse(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -34,7 +40,7 @@ async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JS
 # The user is known but may not use the API: the account is inactive
 # or the role is not allowed. Both get the same answer, so the client
 # cannot learn which one it was.
-async def forbidden_handler(request: Request, exc: PermissionError) -> JSONResponse:
+async def forbidden_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Request rejected: %s", type(exc).__name__)
     return JSONResponse(
         status_code=status.HTTP_403_FORBIDDEN,
@@ -42,10 +48,23 @@ async def forbidden_handler(request: Request, exc: PermissionError) -> JSONRespo
     )
 
 
-# Connects each service exception to its handler. Only our own classes
-# are registered, never the built-in ValueError or PermissionError, so
-# unrelated errors still become a plain 500 without details.
+class InvalidInputResponse(BaseModel):
+    detail: Literal["Invalid input"]
+
+
+# Request and service validation errors share the same public response.
+async def input_validation_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Request rejected: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={"detail": "Invalid input"},
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(InactiveUserError, forbidden_handler)
     app.add_exception_handler(InvalidUserRoleError, forbidden_handler)
     app.add_exception_handler(UserNotFoundError, user_not_found_handler)
+    app.add_exception_handler(AdminRequiredError, forbidden_handler)
+    app.add_exception_handler(InputValidationError, input_validation_handler)
+    app.add_exception_handler(RequestValidationError, input_validation_handler)

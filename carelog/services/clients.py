@@ -12,11 +12,12 @@ from carelog.database.repositories.archive_client import archive_client_record
 from carelog.services.trips import validate_distance_km
 from carelog.services.user_validation import get_active_user, is_admin, validate_user_id
 from carelog.services.text_validation import reject_null_character
+from carelog.services.exceptions import AdminRequiredError, InputValidationError
 
 
 def validate_postal_code(postal_code: str | None) -> str | None:
     if not isinstance(postal_code, str) and postal_code is not None:
-        raise ValueError("Postal code must be a string")
+        raise InputValidationError("Postal code must be a string")
 
     if not postal_code:
         return None
@@ -24,13 +25,13 @@ def validate_postal_code(postal_code: str | None) -> str | None:
     postal_code = postal_code.strip()
 
     if not postal_code:
-        raise ValueError("Postal code cannot be spaces")
+        raise InputValidationError("Postal code cannot be spaces")
 
     if len(postal_code) > 20:
-        raise ValueError("Postal code cannot exceed 20 characters")
+        raise InputValidationError("Postal code cannot exceed 20 characters")
 
     if not postal_code.isascii() or not postal_code.isdigit():
-        raise ValueError("Postal code must contain only digits")
+        raise InputValidationError("Postal code must contain only digits")
 
     return postal_code
 
@@ -55,7 +56,7 @@ def add_client(
     # Name validation
 
     if not isinstance(first_name, str) or not isinstance(last_name, str):
-        raise ValueError("Names must be strings")
+        raise InputValidationError("Names must be strings")
 
     reject_null_character(first_name, "First name")
     reject_null_character(last_name, "Last name")
@@ -64,16 +65,16 @@ def add_client(
     last_name = last_name.strip()
 
     if not first_name or not last_name:
-        raise ValueError("Names cannot be empty")
+        raise InputValidationError("Names cannot be empty")
 
     if len(first_name) > 100 or len(last_name) > 100:
-        raise ValueError("Names cannot exceed 100 characters")
+        raise InputValidationError("Names cannot exceed 100 characters")
 
 
     # Phone number validation
 
     if not isinstance(phone, str) and phone is not None:
-        raise ValueError("Phone number must be strings")
+        raise InputValidationError("Phone number must be strings")
     
     if not phone:
         phone = None
@@ -82,15 +83,15 @@ def add_client(
         reject_null_character(phone, "Phone number")
         phone = phone.strip()
         if phone == "":
-            raise ValueError("Phone number cannot be spaces")
+            raise InputValidationError("Phone number cannot be spaces")
         if len(phone) > 50:
-            raise ValueError("Phone number cannot exceed 50 characters")
+            raise InputValidationError("Phone number cannot exceed 50 characters")
 
 
     # Email validation
 
     if not isinstance(email, str) and email is not None:
-        raise ValueError("Email must be strings")
+        raise InputValidationError("Email must be strings")
 
     if not email:
         email = None
@@ -100,28 +101,28 @@ def add_client(
         email = email.strip()
 
         if email == "":
-            raise ValueError("Email cannot be spaces")
+            raise InputValidationError("Email cannot be spaces")
 
         if len(email) > 255:
-            raise ValueError("Email cannot exceed 255 characters")
+            raise InputValidationError("Email cannot exceed 255 characters")
 
         if email.count("@") != 1:
-            raise ValueError("Email must contain exactly one '@'")
+            raise InputValidationError("Email must contain exactly one '@'")
 
         local, domain = email.split("@")
 
         if not local or not domain:
-            raise ValueError("Email must contain a local part and domain")
+            raise InputValidationError("Email must contain a local part and domain")
 
         for character in email:
             if character.isspace():
-                raise ValueError("Email cannot contain whitespace")
+                raise InputValidationError("Email cannot contain whitespace")
 
 
     # Street address validation:
 
     if not isinstance(street_address, str) and street_address is not None:
-        raise ValueError("Street address must be strings")
+        raise InputValidationError("Street address must be strings")
 
     if not street_address:
         street_address = None
@@ -131,10 +132,10 @@ def add_client(
         street_address = street_address.strip()
 
         if street_address == "":
-            raise ValueError("Street address cannot be spaces")
+            raise InputValidationError("Street address cannot be spaces")
 
         if len(street_address) > 255:
-            raise ValueError("Street address cannot exceed 255 characters")
+            raise InputValidationError("Street address cannot exceed 255 characters")
 
     
     # Postal code validation
@@ -145,7 +146,7 @@ def add_client(
     # City validation
 
     if not isinstance(city, str) and city is not None:
-        raise ValueError("City must be a string")
+        raise InputValidationError("City must be a string")
 
     if not city:
         city = None
@@ -155,10 +156,10 @@ def add_client(
         city = city.strip()
 
         if not city:
-            raise ValueError("City cannot be spaces")
+            raise InputValidationError("City cannot be spaces")
 
         if len(city) > 100:
-            raise ValueError("City cannot exceed 100 characters")
+            raise InputValidationError("City cannot exceed 100 characters")
 
 
     # Distance from home validation
@@ -181,7 +182,7 @@ def add_client(
         actor = get_active_user(cursor, actor_user_id)
 
         if not is_admin(actor):
-            raise PermissionError("Only an admin can add clients")
+            raise AdminRequiredError("Only an admin can add clients")
 
         client_id = insert_client(cursor, actor["id"], first_name, last_name, phone, email, street_address, postal_code, city, distance_from_home_km)
         connection.commit()
