@@ -69,6 +69,12 @@ class VisitComplete(BaseModel):
     note: str | None = None
 
 
+class VisitCancel(BaseModel):
+    # A cancellation has no details to save. A body is not needed, and any
+    # field in one is rejected instead of being silently ignored.
+    model_config = ConfigDict(extra="forbid")
+
+
 class VisitCreateResponse(BaseModel):
     id: int
 

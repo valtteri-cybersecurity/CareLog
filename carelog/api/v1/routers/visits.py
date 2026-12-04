@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, status
 from carelog.services.visits import (
     add_completed_visit,
     add_planned_visit,
+    cancel_visit,
     complete_visit,
     get_planned_visits,
     get_visit,
@@ -20,6 +21,7 @@ from carelog.api.v1.schemas.visits import (
     CompletedVisitCreate,
     PlannedVisitCreate,
     PlannedVisitResponse,
+    VisitCancel,
     VisitComplete,
     VisitCreateResponse,
     VisitNotFoundResponse,
@@ -251,6 +253,48 @@ def complete_visit_by_id(
     )
 
     if completed is False:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Visit not found",
+        )
+
+    return None
+
+
+@router.post(
+    "/visits/{visit_id}/cancel",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        404: {
+            "model": VisitNotFoundResponse,
+            "description": "Visit not found",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def cancel_visit_by_id(
+    cancellation: VisitCancel | None = None,
+    visit_id: int = Path(gt=0, le=2147483647),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    # The visit is not deleted, only its status changes.
+    cancelled = cancel_visit(
+        actor_user_id=actor_user_id,
+        visit_id=visit_id,
+    )
+
+    if cancelled is False:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Visit not found",
