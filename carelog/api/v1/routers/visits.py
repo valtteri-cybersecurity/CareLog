@@ -2,6 +2,7 @@ from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
+from carelog.services.visit_trips import get_visit_trip_details, save_visit_trip
 from carelog.services.visits import (
     add_completed_visit,
     add_planned_visit,
@@ -21,6 +22,7 @@ from carelog.api.errors import (
 from carelog.api.dependencies import get_current_user_id
 from carelog.api.v1.schemas.clients import ClientNotFoundResponse
 from carelog.api.v1.schemas.services import ServiceNotFoundResponse
+from carelog.api.v1.schemas.trips import VisitTripResponse, VisitTripUpdate
 from carelog.api.v1.schemas.visits import (
     CompletedVisitCreate,
     PlannedVisitCreate,
@@ -388,3 +390,92 @@ def list_client_visits(
     )
 
     return visits
+
+
+@router.get(
+    "/visits/{visit_id}/trip",
+    response_model=VisitTripResponse,
+    status_code=status.HTTP_200_OK,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        404: {
+            "model": VisitNotFoundResponse,
+            "description": "Visit not found",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def get_trip_of_visit(
+    visit_id: int = Path(gt=0, le=2147483647),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    # A visit without a saved trip has an empty list of legs. Another
+    # worker's visit gives the same 404 as a missing one.
+    trip = get_visit_trip_details(
+        actor_user_id=actor_user_id,
+        visit_id=visit_id,
+    )
+
+    if trip is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Visit not found",
+        )
+
+    return trip
+
+
+@router.put(
+    "/visits/{visit_id}/trip",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        404: {
+            "model": VisitNotFoundResponse,
+            "description": "Visit not found",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def save_trip_of_visit(
+    trip: VisitTripUpdate,
+    visit_id: int = Path(gt=0, le=2147483647),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    # Creates the trip or replaces it. Repeating the same request leaves
+    # the same legs and total.
+    trip_data = trip.model_dump()
+
+    saved = save_visit_trip(
+        actor_user_id=actor_user_id,
+        visit_id=visit_id,
+        legs=trip_data["legs"],
+    )
+
+    if saved is False:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Visit not found",
+        )
+
+    return None
