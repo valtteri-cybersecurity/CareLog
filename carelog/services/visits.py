@@ -750,7 +750,7 @@ def resolve_planned_schedule(visit: dict, changes: dict) -> tuple:
 
     # Starts from the stored schedule and applies the changes. The exact
     # time decides the day, and the day decides the week. Nothing is
-    # changed silently: conflicting values raise ValueError.
+    # changed silently: conflicting values raise InputValidationError.
     # Returns (planned_week, planned_date, planned_at).
 
     planned_week = visit["planned_week"]
@@ -764,7 +764,7 @@ def resolve_planned_schedule(visit: dict, changes: dict) -> tuple:
         local_date = new_time.astimezone(LOCAL_TIMEZONE).date()
 
         if "planned_date" in changes and changes["planned_date"] != local_date:
-            raise ValueError("Planned date does not match planned time")
+            raise InputValidationError("Planned date does not match planned time")
 
         planned_at = new_time.astimezone(timezone.utc)
         planned_at = planned_at.replace(tzinfo=None, microsecond=0)
@@ -773,7 +773,7 @@ def resolve_planned_schedule(visit: dict, changes: dict) -> tuple:
         week_start = planned_date - timedelta(days=planned_date.weekday())
 
         if "planned_week" in changes and changes["planned_week"] != week_start:
-            raise ValueError("Planned week does not match planned time")
+            raise InputValidationError("Planned week does not match planned time")
 
         planned_week = week_start
 
@@ -787,14 +787,14 @@ def resolve_planned_schedule(visit: dict, changes: dict) -> tuple:
             planned_at = None
 
         if planned_at is not None and new_date != planned_date:
-            raise ValueError("Change or clear the planned time with the date")
+            raise InputValidationError("Change or clear the planned time with the date")
 
         planned_date = new_date
 
         week_start = planned_date - timedelta(days=planned_date.weekday())
 
         if "planned_week" in changes and changes["planned_week"] != week_start:
-            raise ValueError("Planned week does not match planned date")
+            raise InputValidationError("Planned week does not match planned date")
 
         planned_week = week_start
 
@@ -807,7 +807,7 @@ def resolve_planned_schedule(visit: dict, changes: dict) -> tuple:
         if "planned_date" in changes:
 
             if planned_at is not None:
-                raise ValueError("Clear the planned time with the date")
+                raise InputValidationError("Clear the planned time with the date")
 
             planned_date = None
 
@@ -818,10 +818,10 @@ def resolve_planned_schedule(visit: dict, changes: dict) -> tuple:
                 week_start = planned_date - timedelta(days=planned_date.weekday())
 
                 if planned_week != week_start:
-                    raise ValueError("Planned week does not match planned date")
+                    raise InputValidationError("Planned week does not match planned date")
 
     if planned_week is None:
-        raise ValueError("Planned week, date or time is required")
+        raise InputValidationError("Planned week, date or time is required")
 
     return planned_week, planned_date, planned_at
 
@@ -832,14 +832,14 @@ def _validate_visit_changes(changes: dict) -> dict:
     # Client, status and completed fields cannot be changed here.
 
     if not isinstance(changes, dict):
-        raise ValueError("Changes must be a dictionary")
+        raise InputValidationError("Changes must be a dictionary")
 
     if not changes:
-        raise ValueError("No fields to update")
+        raise InputValidationError("No fields to update")
 
     for field in changes:
         if field not in ALLOWED_FIELDS:
-            raise ValueError("Invalid visit field")
+            raise InputValidationError("Invalid visit field")
 
     validated_changes = {}
 
@@ -850,10 +850,10 @@ def _validate_visit_changes(changes: dict) -> dict:
         service_id = changes["service_id"]
 
         if type(service_id) is not int:
-            raise ValueError("Service ID must be an integer")
+            raise InputValidationError("Service ID must be an integer")
 
         if service_id <= 0:
-            raise ValueError("Service ID must be positive")
+            raise InputValidationError("Service ID must be positive")
 
         validated_changes["service_id"] = service_id
 
@@ -863,10 +863,10 @@ def _validate_visit_changes(changes: dict) -> dict:
         priority = changes["priority"]
 
         if type(priority) is not int:
-            raise ValueError("Priority must be an integer")
+            raise InputValidationError("Priority must be an integer")
 
         if priority < 1 or priority > 3:
-            raise ValueError("Priority must be between 1 and 3")
+            raise InputValidationError("Priority must be between 1 and 3")
 
         validated_changes["priority"] = priority
 
@@ -895,16 +895,16 @@ def _validate_visit_schedule_changes(changes: dict) -> None:
         if planned_week is not None:
 
             if type(planned_week) is not date:
-                raise ValueError("Planned week must be a date")
+                raise InputValidationError("Planned week must be a date")
 
             if planned_week.weekday() != 0:
-                raise ValueError("Planned week must be a Monday")
+                raise InputValidationError("Planned week must be a Monday")
 
     if "planned_date" in changes:
         planned_date = changes["planned_date"]
 
         if planned_date is not None and type(planned_date) is not date:
-            raise ValueError("Planned date must be a date")
+            raise InputValidationError("Planned date must be a date")
 
     if "planned_at" in changes:
         planned_at = changes["planned_at"]
@@ -912,10 +912,18 @@ def _validate_visit_schedule_changes(changes: dict) -> None:
         if planned_at is not None:
 
             if not isinstance(planned_at, datetime):
-                raise ValueError("Planned time must be a datetime")
+                raise InputValidationError("Planned time must be a datetime")
 
             if planned_at.tzinfo is None or planned_at.utcoffset() is None:
-                raise ValueError("Planned time must include a time zone")
+                raise InputValidationError("Planned time must include a time zone")
+
+            # A time at the very edge of the supported years cannot be
+            # converted.
+            try:
+                planned_at.astimezone(LOCAL_TIMEZONE)
+                planned_at.astimezone(timezone.utc)
+            except OverflowError as error:
+                raise InputValidationError("Planned time is out of range") from error
 
 
 def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
@@ -925,10 +933,10 @@ def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
     validate_user_id(actor_user_id)
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
     validated_changes = _validate_visit_changes(changes)
     _validate_visit_schedule_changes(changes)
@@ -968,7 +976,7 @@ def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
             return False
 
         if visit["status"] != "planned":
-            raise ValueError("Only planned visits can be updated")
+            raise InputValidationError("Only planned visits can be updated")
 
         # All three schedule fields are saved together, so they never
         # disagree with each other.
@@ -984,12 +992,20 @@ def update_visit(actor_user_id: int, visit_id: int, changes: dict) -> bool:
 
         # The record function checks the status again. The row is already
         # locked by this transaction, so locking it again does not wait.
-        updated = update_visit_record(
-            cursor,
-            actor["id"],
-            visit_id,
-            validated_changes
-        )
+        try:
+            updated = update_visit_record(
+                cursor,
+                actor["id"],
+                visit_id,
+                validated_changes
+            )
+        except ForeignKeyViolation as error:
+            # Only a missing service is translated. Every other database
+            # error is passed on unchanged.
+            if error.diag.constraint_name != VISIT_SERVICE_CONSTRAINT:
+                raise
+
+            raise ServiceNotFoundError("Service not found") from error
 
         connection.commit()
 
@@ -1030,10 +1046,10 @@ def complete_visit(
     # Visit ID validation
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
     # Values given by the user follow the same rules as in
     # add_completed_visit(). Times are returned in UTC.
@@ -1072,7 +1088,7 @@ def complete_visit(
             return False
 
         if visit["status"] != "planned":
-            raise ValueError("Only planned visits can be completed")
+            raise InputValidationError("Only planned visits can be completed")
 
         # Default day: the planned day, then the day of the planned time,
         # and for a visit planned only for a week, today.
@@ -1089,7 +1105,7 @@ def complete_visit(
                 completed_date = today
 
             if completed_date > today:
-                raise ValueError("Completed date cannot be in the future")
+                raise InputValidationError("Completed date cannot be in the future")
 
         completed = complete_visit_record(
             cursor,

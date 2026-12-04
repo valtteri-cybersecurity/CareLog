@@ -1,13 +1,14 @@
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from fastapi import status
 
 from carelog.services.clients import archive_client
-from carelog.services.visits import add_planned_visit
+from carelog.services.visits import add_completed_visit, add_planned_visit
 from tests.postgres_helpers import insert_client, insert_service, insert_user
 
 
@@ -1897,4 +1898,1748 @@ def test_create_completed_visit_openapi_contract(api_client):
     assert responses["401"]["description"] == "Authentication required"
     assert responses["403"]["description"] == "Forbidden"
     assert responses["404"]["description"] == "Client or service not found"
+    assert responses["422"]["description"] == "Invalid input"
+
+
+# GET /visits/{visit_id}
+
+
+EXPECTED_VISIT_FIELDS = {
+    "id",
+    "client_id",
+    "service_id",
+    "status",
+    "priority",
+    "planned_week",
+    "planned_date",
+    "planned_at",
+    "planned_duration_minutes",
+    "description",
+    "price",
+    "completed_date",
+    "duration_minutes",
+    "started_at",
+    "ended_at",
+    "distance_km",
+}
+
+
+def visit_url(visit_id):
+    return f"/api/v1/visits/{visit_id}"
+
+
+def block_get_visit_call(monkeypatch):
+    def unexpected_service_call(*args, **kwargs):
+        pytest.fail("Service must not be called")
+
+    monkeypatch.setattr("carelog.api.v1.routers.visits.get_visit", unexpected_service_call)
+
+
+def test_get_visit_planned_success_for_worker(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    # Arrange
+    visit_id, client_id, service_id = insert_planned_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        "Morning visit",
+        planned_week=date(2026, 12, 7),
+        planned_date=date(2026, 12, 9),
+        planned_at=datetime(2026, 12, 9, 8, 0),
+        planned_duration_minutes=60,
+        price=Decimal("35.50"),
+    )
+
+    # Act
+    with as_user(user_ids["worker"]):
+        response = api_client.get(visit_url(visit_id))
+
+    # Assert
+    assert response.status_code == status.HTTP_200_OK
+
+    body = response.json()
+
+    assert body["id"] == visit_id
+    assert body["client_id"] == client_id
+    assert body["service_id"] == service_id
+    assert body["status"] == "planned"
+    assert body["priority"] == 2
+    assert body["planned_week"] == "2026-12-07"
+    assert body["planned_date"] == "2026-12-09"
+    assert parse_utc_timestamp(body["planned_at"]) == datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc)
+    assert body["planned_duration_minutes"] == 60
+    assert body["description"] == "Morning visit"
+    assert body["price"] == "35.50"
+    assert body["completed_date"] is None
+    assert body["duration_minutes"] is None
+    assert body["started_at"] is None
+    assert body["ended_at"] is None
+    assert body["distance_km"] is None
+
+
+def test_get_visit_completed_success_for_worker(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    # Arrange
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+    plus_three = timezone(timedelta(hours=3))
+    visit_id = add_completed_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        started_at=datetime(2024, 5, 10, 8, 0, tzinfo=plus_three),
+        ended_at=datetime(2024, 5, 10, 9, 30, tzinfo=plus_three),
+        description="Shopping help",
+        distance_km=Decimal("12.50"),
+        price=Decimal("35.50"),
+    )
+
+    # Act
+    with as_user(user_ids["worker"]):
+        response = api_client.get(visit_url(visit_id))
+
+    # Assert
+    assert response.status_code == status.HTTP_200_OK
+
+    body = response.json()
+
+    assert body["id"] == visit_id
+    assert body["client_id"] == client_id
+    assert body["service_id"] == service_id
+    assert body["status"] == "completed"
+    assert body["planned_week"] is None
+    assert body["planned_date"] is None
+    assert body["planned_at"] is None
+    assert body["planned_duration_minutes"] is None
+    assert body["completed_date"] == "2024-05-10"
+    assert body["duration_minutes"] == 90
+    assert body["description"] == "Shopping help"
+    assert body["distance_km"] == "12.50"
+    assert body["price"] == "35.50"
+
+
+def test_get_visit_cancelled_success_for_worker(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, client_id, service_id = insert_planned_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        "Cancelled visit",
+        status_value="cancelled",
+        planned_week=date(2026, 12, 7),
+        price=Decimal("20.00"),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = api_client.get(visit_url(visit_id))
+
+    assert response.status_code == status.HTTP_200_OK
+
+    body = response.json()
+
+    assert body["id"] == visit_id
+    assert body["client_id"] == client_id
+    assert body["service_id"] == service_id
+    assert body["status"] == "cancelled"
+    assert body["planned_week"] == "2026-12-07"
+    assert body["price"] == "20.00"
+
+
+def test_get_visit_admin_sees_any_worker_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    other_planned_id, _, _ = insert_planned_visit_row(
+        migrated_cursor, user_ids["other_worker"], "Other planned", planned_week=date(2026, 12, 7)
+    )
+    other_completed_id = add_completed_visit(
+        user_ids["other_worker"],
+        insert_client(migrated_cursor, user_ids["other_worker"]),
+        insert_service(migrated_cursor, user_ids["other_worker"]),
+        completed_date=date(2024, 5, 10),
+    )
+
+    with as_user(user_ids["admin"]):
+        planned_response = api_client.get(visit_url(other_planned_id))
+        completed_response = api_client.get(visit_url(other_completed_id))
+
+    assert planned_response.status_code == status.HTTP_200_OK
+    assert planned_response.json()["id"] == other_planned_id
+    assert planned_response.json()["status"] == "planned"
+    assert completed_response.status_code == status.HTTP_200_OK
+    assert completed_response.json()["id"] == other_completed_id
+    assert completed_response.json()["status"] == "completed"
+
+
+def test_get_visit_response_has_only_approved_fields(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    planned_id, _, _ = insert_planned_visit_row(
+        migrated_cursor, user_ids["worker"], "Planned", planned_week=date(2026, 12, 7)
+    )
+    completed_id = add_completed_visit(
+        user_ids["worker"],
+        insert_client(migrated_cursor, user_ids["worker"]),
+        insert_service(migrated_cursor, user_ids["worker"]),
+        completed_date=date(2024, 5, 10),
+    )
+
+    with as_user(user_ids["worker"]):
+        planned_response = api_client.get(visit_url(planned_id))
+        completed_response = api_client.get(visit_url(completed_id))
+
+    assert planned_response.status_code == status.HTTP_200_OK
+    assert completed_response.status_code == status.HTTP_200_OK
+    assert set(planned_response.json()) == EXPECTED_VISIT_FIELDS
+    assert set(completed_response.json()) == EXPECTED_VISIT_FIELDS
+
+
+def test_get_visit_returns_utc_timestamps(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    # 10:30 at +02:00 is 08:30 UTC for a planned time.
+    # 08:00 at +03:00 is 05:00 UTC for an actual start time.
+    plus_two = timezone(timedelta(hours=2))
+    plus_three = timezone(timedelta(hours=3))
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+
+    planned_id = add_planned_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        planned_at=datetime(2026, 12, 10, 10, 30, tzinfo=plus_two),
+    )
+    completed_id = add_completed_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        started_at=datetime(2024, 5, 10, 8, 0, tzinfo=plus_three),
+        ended_at=datetime(2024, 5, 10, 9, 30, tzinfo=plus_three),
+    )
+
+    with as_user(user_ids["worker"]):
+        planned_response = api_client.get(visit_url(planned_id))
+        completed_response = api_client.get(visit_url(completed_id))
+
+    planned_body = planned_response.json()
+    completed_body = completed_response.json()
+
+    assert parse_utc_timestamp(planned_body["planned_at"]) == datetime(
+        2026, 12, 10, 8, 30, tzinfo=timezone.utc
+    )
+    assert parse_utc_timestamp(completed_body["started_at"]) == datetime(
+        2024, 5, 10, 5, 0, tzinfo=timezone.utc
+    )
+    assert parse_utc_timestamp(completed_body["ended_at"]) == datetime(
+        2024, 5, 10, 6, 30, tzinfo=timezone.utc
+    )
+
+
+def test_get_visit_returns_decimals_as_strings(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+    visit_id = add_completed_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        completed_date=date(2024, 5, 10),
+        distance_km=Decimal("12.50"),
+        price=Decimal("0.01"),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = api_client.get(visit_url(visit_id))
+
+    assert response.status_code == status.HTTP_200_OK
+
+    body = response.json()
+
+    assert type(body["distance_km"]) is str
+    assert type(body["price"]) is str
+    assert body["distance_km"] == "12.50"
+    assert body["price"] == "0.01"
+
+
+@pytest.mark.parametrize(
+    "visit_id_text",
+    ["0", "-1", "2147483648", "abc"],
+    ids=["zero", "negative", "above_int_max", "text"],
+)
+def test_get_visit_rejects_invalid_id(
+    api_client, as_user, visits_api_database, user_ids, monkeypatch, visit_id_text
+):
+    block_get_visit_call(monkeypatch)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.get(visit_url(visit_id_text))
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+
+
+@pytest.mark.parametrize("visit_id", [999999, 2147483647])
+def test_get_visit_missing_returns_404(
+    api_client, as_user, visits_api_database, user_ids, visit_id
+):
+    with as_user(user_ids["worker"]):
+        response = api_client.get(visit_url(visit_id))
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json() == {"detail": "Visit not found"}
+
+
+def test_get_visit_other_worker_gets_same_404_as_missing(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    other_visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor, user_ids["other_worker"], "Other visit", planned_week=date(2026, 12, 7)
+    )
+    admin_id = user_ids["admin"]
+    other_worker_id = user_ids["other_worker"]
+
+    with as_user(user_ids["worker"]):
+        other_response = api_client.get(visit_url(other_visit_id))
+        missing_response = api_client.get(visit_url(999999))
+        overridden_response = api_client.get(
+            visit_url(other_visit_id),
+            params={"actor_user_id": admin_id, "user_id": other_worker_id, "role": "admin"},
+        )
+
+    assert other_response.status_code == status.HTTP_404_NOT_FOUND
+    assert other_response.json() == {"detail": "Visit not found"}
+    assert other_response.status_code == missing_response.status_code
+    assert other_response.text == missing_response.text
+    assert overridden_response.status_code == status.HTTP_404_NOT_FOUND
+    assert overridden_response.text == missing_response.text
+
+
+def test_get_visit_does_not_shadow_planned_list(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    planned_id, _, _ = insert_planned_visit_row(
+        migrated_cursor, user_ids["worker"], "Planned", planned_week=date(2026, 12, 7)
+    )
+
+    with as_user(user_ids["worker"]):
+        response = api_client.get(PLANNED_VISITS_URL)
+
+    assert response.status_code == status.HTTP_200_OK
+
+    body = response.json()
+
+    assert type(body) is list
+
+    returned_ids = []
+
+    for visit in body:
+        returned_ids.append(visit["id"])
+
+    assert returned_ids == [planned_id]
+
+
+def test_get_visit_unknown_user(
+    api_client, as_user, visits_api_database, user_ids
+):
+    unknown_user_id = max(user_ids.values()) + 1000
+
+    with as_user(unknown_user_id):
+        response = api_client.get(visit_url(1))
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"CARELOG_ENV": "production"}],
+    ids=["no_settings", "not_development"],
+)
+def test_get_visit_unauthenticated(api_client, monkeypatch, settings):
+    def fixed_settings(path):
+        return settings
+
+    monkeypatch.setattr("carelog.api.dependencies.dotenv_values", fixed_settings)
+    block_get_visit_call(monkeypatch)
+
+    response = api_client.get(visit_url(1))
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize("role", ["admin", "worker"])
+def test_get_visit_inactive_user(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, role
+):
+    inactive_id = insert_user(migrated_cursor, f"inactive.get.visit.{role}@example.com", role, False)
+
+    with as_user(inactive_id):
+        response = api_client.get(visit_url(1))
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json() == {"detail": "Forbidden"}
+
+
+def test_get_visit_openapi_contract(api_client):
+    document = api_client.get("/openapi.json").json()
+
+    operation = document["paths"]["/api/v1/visits/{visit_id}"]["get"]
+    responses = operation["responses"]
+
+    assert responses["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitResponse"
+    }
+    assert responses["401"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/AuthenticationRequiredResponse"
+    }
+    assert responses["403"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ForbiddenResponse"
+    }
+    assert responses["404"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitNotFoundResponse"
+    }
+    assert responses["422"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/InvalidInputResponse"
+    }
+
+
+# PATCH /visits/{visit_id}
+
+
+def block_update_visit_call(monkeypatch):
+    def unexpected_service_call(*args, **kwargs):
+        pytest.fail("Service must not be called")
+
+    monkeypatch.setattr("carelog.api.v1.routers.visits.update_visit", unexpected_service_call)
+
+
+def scheduled_planned_visit(cursor, owner_id):
+    # A planned visit with a day, a time, a duration and a price.
+    # The time 08:00 UTC is 10:00 in Helsinki on the planned day.
+    return insert_planned_visit_row(
+        cursor,
+        owner_id,
+        "Scheduled visit",
+        planned_week=date(2026, 12, 7),
+        planned_date=date(2026, 12, 9),
+        planned_at=datetime(2026, 12, 9, 8, 0),
+        planned_duration_minutes=60,
+        price=Decimal("35.50"),
+    )
+
+
+def test_update_visit_single_field_for_worker(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert response.content == b""
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({"priority": 1, "updated_by_user_id": user_ids["worker"]})
+
+    assert after == expected
+
+
+def test_update_visit_multiple_fields_for_worker(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    new_service_id = insert_service(migrated_cursor, user_ids["worker"])
+    body = {
+        "service_id": new_service_id,
+        "priority": 1,
+        "planned_at": "2026-12-14T10:30:00+02:00",
+        "planned_duration_minutes": 45,
+        "description": "  New text  ",
+    }
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json=body)
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["service_id"] == new_service_id
+    assert after["priority"] == 1
+    assert after["planned_at"] == datetime(2026, 12, 14, 8, 30)
+    assert after["planned_date"] == date(2026, 12, 14)
+    assert after["planned_week"] == date(2026, 12, 14)
+    assert after["planned_duration_minutes"] == 45
+    assert after["description"] == "New text"
+    assert str(after["price"]) == "35.50"
+    assert after["user_id"] == user_ids["worker"]
+    assert after["created_by_user_id"] == user_ids["worker"]
+    assert after["updated_by_user_id"] == user_ids["worker"]
+
+
+def test_update_visit_admin_updates_other_worker_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["other_worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"priority": 3, "description": "Admin change"},
+        )
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "priority": 3,
+        "description": "Admin change",
+        "updated_by_user_id": user_ids["admin"],
+    })
+
+    assert after == expected
+    assert after["user_id"] == user_ids["other_worker"]
+    assert after["created_by_user_id"] == user_ids["other_worker"]
+
+
+def test_update_visit_omitted_fields_keep_values(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    # Planned visits have no distance in the API. A value is set directly
+    # in the row, to check that the update does not touch it.
+    migrated_cursor.execute(
+        "UPDATE visits SET distance_km = %s WHERE id = %s",
+        (Decimal("12.50"), visit_id),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"description": "Only text"})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({"description": "Only text", "updated_by_user_id": user_ids["worker"]})
+
+    assert after == expected
+    assert str(after["price"]) == "35.50"
+    assert str(after["distance_km"]) == "12.50"
+    assert after["planned_at"] == datetime(2026, 12, 9, 8, 0)
+    assert after["planned_date"] == date(2026, 12, 9)
+    assert after["planned_week"] == date(2026, 12, 7)
+
+
+def test_update_visit_null_clears_description_duration_and_time(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"description": None, "planned_duration_minutes": None, "planned_at": None},
+        )
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "description": None,
+        "planned_duration_minutes": None,
+        "planned_at": None,
+        "updated_by_user_id": user_ids["worker"],
+    })
+
+    assert after == expected
+
+
+def test_update_visit_null_clears_date_and_time(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"planned_date": None, "planned_at": None},
+        )
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["planned_date"] is None
+    assert after["planned_at"] is None
+    assert after["planned_week"] == date(2026, 12, 7)
+
+
+def test_update_planned_at_moves_day_and_week(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"planned_at": "2026-12-14T10:30:00+02:00"},
+        )
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    # 10:30 at +02:00 is 08:30 UTC, and the Helsinki day is 2026-12-14.
+    assert after["planned_at"] == datetime(2026, 12, 14, 8, 30)
+    assert after["planned_date"] == date(2026, 12, 14)
+    assert after["planned_week"] == date(2026, 12, 14)
+
+
+def test_update_planned_at_uses_helsinki_day_at_midnight(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"planned_at": "2026-12-10T00:30:00+02:00"},
+        )
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    # 00:30 in Helsinki on 2026-12-10 is 22:30 UTC on the day before.
+    assert after["planned_at"] == datetime(2026, 12, 9, 22, 30)
+    assert after["planned_date"] == date(2026, 12, 10)
+    assert after["planned_week"] == date(2026, 12, 7)
+
+
+def test_update_planned_date_moves_week(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        "Day only",
+        planned_week=date(2026, 12, 7),
+        planned_date=date(2026, 12, 9),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"planned_date": "2026-12-14"})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["planned_date"] == date(2026, 12, 14)
+    assert after["planned_week"] == date(2026, 12, 14)
+
+
+def test_update_planned_date_with_cleared_time_moves_day(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"planned_date": "2026-12-10", "planned_at": None},
+        )
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["planned_date"] == date(2026, 12, 10)
+    assert after["planned_at"] is None
+    assert after["planned_week"] == date(2026, 12, 7)
+
+
+def test_update_planned_week_alone_on_week_only_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor, user_ids["worker"], "Week only", planned_week=date(2026, 12, 7)
+    )
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"planned_week": "2026-12-14"})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["planned_week"] == date(2026, 12, 14)
+    assert after["planned_date"] is None
+
+
+def test_update_clear_time_keeps_day(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"planned_at": None})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["planned_at"] is None
+    assert after["planned_date"] == date(2026, 12, 9)
+    assert after["planned_week"] == date(2026, 12, 7)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"planned_date": "2026-12-10"},
+        {"planned_week": "2026-12-08"},
+        {"planned_week": "2026-12-14"},
+        {"planned_date": "2026-12-15", "planned_week": "2026-12-07"},
+        {"planned_at": "2026-12-10T10:30:00+02:00", "planned_date": "2026-12-11"},
+        {"planned_at": "2026-12-10T10:30:00+02:00", "planned_week": "2026-12-14"},
+        {"planned_date": None},
+        {"planned_week": None},
+        {"planned_week": None, "planned_date": None, "planned_at": None},
+        {"planned_at": "2026-12-10T10:30:00"},
+        {"planned_at": "0001-01-01T00:00:00+14:00"},
+        {"planned_at": "9999-12-31T23:59:00-14:00"},
+        {"planned_week": "not-a-date"},
+    ],
+    ids=[
+        "date_change_keeps_old_time",
+        "non_monday_week",
+        "week_conflicts_with_date",
+        "date_conflicts_with_week",
+        "time_conflicts_with_date",
+        "time_conflicts_with_week",
+        "clear_date_keeps_time",
+        "clear_week_keeps_date",
+        "clear_whole_schedule",
+        "naive_time",
+        "time_at_lower_year_edge",
+        "time_at_upper_year_edge",
+        "invalid_week_text",
+    ],
+)
+def test_update_visit_rejects_invalid_schedule(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, body
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json=body)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+UPDATE_INVALID_FIELD_CASES = [
+    ("service_id", None),
+    ("service_id", 0),
+    ("service_id", -1),
+    ("service_id", 2147483648),
+    ("service_id", "1"),
+    ("service_id", True),
+    ("priority", None),
+    ("priority", 0),
+    ("priority", 4),
+    ("priority", "2"),
+    ("priority", True),
+    ("planned_duration_minutes", 0),
+    ("planned_duration_minutes", -5),
+    ("planned_duration_minutes", 2147483648),
+    ("planned_duration_minutes", "60"),
+    ("planned_duration_minutes", True),
+    ("description", "Bad\u0000text"),
+    ("description", "a" * 65536),
+    ("description", 123),
+]
+
+UPDATE_INVALID_FIELD_IDS = [
+    "service_id_null",
+    "service_id_zero",
+    "service_id_negative",
+    "service_id_above_int_max",
+    "service_id_string",
+    "service_id_bool",
+    "priority_null",
+    "priority_zero",
+    "priority_above_range",
+    "priority_string",
+    "priority_bool",
+    "duration_zero",
+    "duration_negative",
+    "duration_above_int_max",
+    "duration_string",
+    "duration_bool",
+    "description_null_character",
+    "description_too_long",
+    "description_not_string",
+]
+
+
+@pytest.mark.parametrize("field_name, value", UPDATE_INVALID_FIELD_CASES, ids=UPDATE_INVALID_FIELD_IDS)
+def test_update_visit_rejects_invalid_field(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, field_name, value
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={field_name: value})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_update_visit_rejects_lone_surrogate_description(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    # json.dumps writes the lone surrogate as a JSON escape, so the raw
+    # request content contains the escape text.
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            content=json.dumps({"description": "\ud800"}),
+            headers={"Content-Type": "application/json"},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "client_id",
+        "status",
+        "user_id",
+        "created_by_user_id",
+        "updated_by_user_id",
+        "price",
+        "distance_km",
+        "completed_date",
+        "note",
+    ],
+)
+def test_update_visit_rejects_protected_fields(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, field_name
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+    extra_values = {
+        "client_id": 1,
+        "status": "completed",
+        "user_id": user_ids["other_worker"],
+        "created_by_user_id": user_ids["other_worker"],
+        "updated_by_user_id": user_ids["admin"],
+        "price": "10.00",
+        "distance_km": "1.00",
+        "completed_date": "2024-05-10",
+        "note": "Visit note",
+    }
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={field_name: extra_values[field_name]})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_update_visit_rejects_empty_body(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_update_visit_validation_error_does_not_echo_input(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"priority": 9, "description": "Secret visit text"},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert "Secret" not in response.text
+
+
+def test_update_completed_visit_is_rejected(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+    visit_id = add_completed_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        completed_date=date(2024, 5, 10),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_update_cancelled_visit_is_rejected(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        "Cancelled",
+        status_value="cancelled",
+        planned_week=date(2026, 12, 7),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_update_visit_nonexistent_service_rolls_back(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    # The description is in the same request, so it must not be saved either.
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(
+            visit_url(visit_id),
+            json={"service_id": 999999, "description": "Changed"},
+        )
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json() == {"detail": "Service not found"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+@pytest.mark.parametrize("visit_id", [999999, 2147483647])
+def test_update_visit_missing_returns_404(
+    api_client, as_user, visits_api_database, user_ids, visit_id
+):
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json() == {"detail": "Visit not found"}
+
+
+def test_update_visit_other_worker_gets_same_404_and_row_is_unchanged(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    other_visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["other_worker"])
+    before = fetch_visit_row(migrated_cursor, other_visit_id)
+    admin_id = user_ids["admin"]
+    other_worker_id = user_ids["other_worker"]
+
+    with as_user(user_ids["worker"]):
+        other_response = api_client.patch(visit_url(other_visit_id), json={"priority": 1})
+        missing_response = api_client.patch(visit_url(999999), json={"priority": 1})
+        overridden_response = api_client.patch(
+            visit_url(other_visit_id),
+            json={"priority": 1},
+            params={"actor_user_id": admin_id, "user_id": other_worker_id, "role": "admin"},
+        )
+
+    assert other_response.status_code == status.HTTP_404_NOT_FOUND
+    assert other_response.json() == {"detail": "Visit not found"}
+    assert other_response.status_code == missing_response.status_code
+    assert other_response.text == missing_response.text
+    assert overridden_response.text == missing_response.text
+    assert fetch_visit_row(migrated_cursor, other_visit_id) == before
+
+
+@pytest.mark.parametrize("visit_id_text", ["0", "-1", "2147483648", "abc"], ids=["zero", "negative", "above_int_max", "text"])
+def test_update_visit_rejects_invalid_id(
+    api_client, as_user, visits_api_database, user_ids, monkeypatch, visit_id_text
+):
+    block_update_visit_call(monkeypatch)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(visit_url(visit_id_text), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+
+
+def test_update_visit_planned_path_is_not_a_visit_id(
+    api_client, as_user, visits_api_database, user_ids, monkeypatch
+):
+    block_update_visit_call(monkeypatch)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.patch(PLANNED_VISITS_URL, json={"priority": 1})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+
+
+def test_update_visit_does_not_affect_create_routes(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        planned_response = api_client.post(PLANNED_VISITS_URL, json=valid_body(client_id, service_id))
+        completed_response = api_client.post(COMPLETED_VISITS_URL, json=completed_body(client_id, service_id))
+
+    assert planned_response.status_code == status.HTTP_201_CREATED
+    assert completed_response.status_code == status.HTTP_201_CREATED
+
+
+def test_update_visit_unknown_user(
+    api_client, as_user, visits_api_database, user_ids
+):
+    unknown_user_id = max(user_ids.values()) + 1000
+
+    with as_user(unknown_user_id):
+        response = api_client.patch(visit_url(1), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"CARELOG_ENV": "production"}],
+    ids=["no_settings", "not_development"],
+)
+def test_update_visit_unauthenticated(api_client, monkeypatch, settings):
+    def fixed_settings(path):
+        return settings
+
+    monkeypatch.setattr("carelog.api.dependencies.dotenv_values", fixed_settings)
+    block_update_visit_call(monkeypatch)
+
+    response = api_client.patch(visit_url(1), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize("role", ["admin", "worker"])
+def test_update_visit_inactive_user(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, role
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+    inactive_id = insert_user(migrated_cursor, f"inactive.update.visit.{role}@example.com", role, False)
+
+    with as_user(inactive_id):
+        response = api_client.patch(visit_url(visit_id), json={"priority": 1})
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json() == {"detail": "Forbidden"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_update_visit_openapi_contract(api_client):
+    document = api_client.get("/openapi.json").json()
+
+    operation = document["paths"]["/api/v1/visits/{visit_id}"]["patch"]
+    responses = operation["responses"]
+
+    assert operation["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitUpdate"
+    }
+    assert "204" in responses
+    assert "content" not in responses["204"]
+    assert responses["401"]["description"] == "Authentication required"
+    assert responses["403"]["description"] == "Forbidden"
+    assert responses["404"]["description"] == "Visit or service not found"
+    assert responses["422"]["description"] == "Invalid input"
+
+
+# POST /visits/{visit_id}/complete
+
+
+def complete_url(visit_id):
+    return f"/api/v1/visits/{visit_id}/complete"
+
+
+def block_complete_visit_call(monkeypatch):
+    def unexpected_service_call(*args, **kwargs):
+        pytest.fail("Service must not be called")
+
+    monkeypatch.setattr("carelog.api.v1.routers.visits.complete_visit", unexpected_service_call)
+
+
+def fetch_visit_notes(cursor, visit_id):
+    cursor.execute(
+        "SELECT visit_id, content, created_by_user_id FROM visit_notes WHERE visit_id = %s",
+        (visit_id,),
+    )
+    return cursor.fetchall()
+
+
+def past_planned_visit(cursor, owner_id):
+    # A planned visit of the week of 2024-05-06, for 2024-05-10 at 08:30
+    # Helsinki time, which is 05:30 UTC. It has a price and a duration.
+    return insert_planned_visit_row(
+        cursor,
+        owner_id,
+        "Past visit",
+        planned_week=date(2024, 5, 6),
+        planned_date=date(2024, 5, 10),
+        planned_at=datetime(2024, 5, 10, 5, 30),
+        planned_duration_minutes=60,
+        price=Decimal("35.50"),
+    )
+
+
+def test_complete_visit_with_empty_body_uses_planned_date(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert response.content == b""
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "status": "completed",
+        "completed_date": date(2024, 5, 10),
+        "updated_by_user_id": user_ids["worker"],
+    })
+
+    # Actual times and duration stay unknown.
+    assert after == expected
+    assert after["started_at"] is None
+    assert after["ended_at"] is None
+    assert after["duration_minutes"] is None
+
+
+def test_complete_visit_default_day_from_planned_at_in_helsinki(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    # 2024-05-09 21:30 UTC is 2024-05-10 00:30 in Helsinki, so the day is the 10th.
+    visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        "Time only",
+        planned_week=date(2024, 5, 6),
+        planned_at=datetime(2024, 5, 9, 21, 30),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["status"] == "completed"
+    assert after["completed_date"] == date(2024, 5, 10)
+    assert after["started_at"] is None
+    assert after["ended_at"] is None
+    assert after["duration_minutes"] is None
+
+
+def test_complete_visit_week_only_plan_uses_today(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor, user_ids["worker"], "Week only", planned_week=date(2024, 5, 6)
+    )
+    today = datetime.now(ZoneInfo("Europe/Helsinki")).date()
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["status"] == "completed"
+    assert after["completed_date"] == today
+    assert after["duration_minutes"] is None
+
+
+def test_complete_visit_keeps_plan_price_and_distance(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, client_id, service_id = past_planned_visit(migrated_cursor, user_ids["worker"])
+    # Planned visits have no distance in the API. A value is set directly
+    # in the row, to check that completion does not touch it.
+    migrated_cursor.execute(
+        "UPDATE visits SET distance_km = %s WHERE id = %s",
+        (Decimal("12.50"), visit_id),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+
+    assert after["client_id"] == client_id
+    assert after["service_id"] == service_id
+    assert after["user_id"] == user_ids["worker"]
+    assert after["created_by_user_id"] == user_ids["worker"]
+    assert after["planned_week"] == date(2024, 5, 6)
+    assert after["planned_date"] == date(2024, 5, 10)
+    assert after["planned_duration_minutes"] == 60
+    assert str(after["price"]) == "35.50"
+    assert str(after["distance_km"]) == "12.50"
+    expected = dict(before)
+    expected.update({
+        "status": "completed",
+        "completed_date": date(2024, 5, 10),
+        "updated_by_user_id": user_ids["worker"],
+    })
+
+    assert after == expected
+
+
+def test_complete_visit_with_own_times_and_note(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+    body = {
+        "started_at": "2024-05-10T08:00:00+03:00",
+        "ended_at": "2024-05-10T09:30:00+03:00",
+        "note": "  Visit note text  ",
+    }
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json=body)
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "status": "completed",
+        "completed_date": date(2024, 5, 10),
+        # 08:00 and 09:30 at +03:00 are stored as UTC.
+        "started_at": datetime(2024, 5, 10, 5, 0),
+        "ended_at": datetime(2024, 5, 10, 6, 30),
+        "duration_minutes": 90,
+        "updated_by_user_id": user_ids["worker"],
+    })
+
+    assert after == expected
+    assert fetch_visit_notes(migrated_cursor, visit_id) == [
+        (visit_id, "Visit note text", user_ids["worker"]),
+    ]
+
+
+def test_complete_visit_with_own_date_and_duration(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(
+            complete_url(visit_id),
+            json={"completed_date": "2024-05-11", "duration_minutes": 45},
+        )
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "status": "completed",
+        "completed_date": date(2024, 5, 11),
+        "duration_minutes": 45,
+        "updated_by_user_id": user_ids["worker"],
+    })
+
+    assert after == expected
+
+
+def test_complete_visit_admin_keeps_worker_owner(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["other_worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "status": "completed",
+        "completed_date": date(2024, 5, 10),
+        "updated_by_user_id": user_ids["admin"],
+    })
+
+    assert after == expected
+    assert after["user_id"] == user_ids["other_worker"]
+    assert after["created_by_user_id"] == user_ids["other_worker"]
+
+
+def test_complete_visit_second_completion_is_rejected(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        first_response = api_client.post(complete_url(visit_id), json={"note": "First note"})
+
+    assert first_response.status_code == status.HTTP_204_NO_CONTENT
+
+    after_first = fetch_visit_row(migrated_cursor, visit_id)
+    notes_after_first = fetch_visit_notes(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        second_response = api_client.post(
+            complete_url(visit_id),
+            json={"note": "Second note", "duration_minutes": 30},
+        )
+
+    assert second_response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert second_response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == after_first
+    assert fetch_visit_notes(migrated_cursor, visit_id) == notes_after_first
+
+
+def test_complete_visit_rejects_completed_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+    visit_id = add_completed_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        completed_date=date(2024, 5, 10),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={"note": "Late note"})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+    assert fetch_visit_notes(migrated_cursor, visit_id) == []
+
+
+def test_complete_visit_rejects_cancelled_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        "Cancelled",
+        status_value="cancelled",
+        planned_week=date(2024, 5, 6),
+        planned_date=date(2024, 5, 10),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_complete_visit_rejects_future_planned_date(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = insert_planned_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        "Future",
+        planned_week=date(2098, 12, 28),
+        planned_date=date(2099, 1, 1),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+COMPLETE_INVALID_TIME_CASES = [
+    {"started_at": "2024-05-10T08:00:00"},
+    {"started_at": "2024-05-10T08:00:00+03:00", "ended_at": "2024-05-10T09:00:00"},
+    {"started_at": "0001-01-01T00:00:00+14:00"},
+    {"started_at": "9999-12-31T23:59:00-14:00"},
+    {"started_at": "2024-05-10T08:00:00+03:00", "ended_at": "0001-01-01T00:00:00+14:00"},
+    {"started_at": "2024-05-10T08:00:00+03:00", "ended_at": "9999-12-31T23:59:00-14:00"},
+    {"ended_at": "2024-05-10T09:00:00+03:00"},
+    {"started_at": "2024-05-10T09:00:00+03:00", "ended_at": "2024-05-10T08:00:00+03:00"},
+    {"started_at": "2024-05-10T08:00:00+03:00", "ended_at": "2024-05-10T08:00:00+03:00"},
+    {"started_at": "2099-01-01T08:00:00+02:00"},
+    {"started_at": "2024-05-10T08:00:00+03:00", "ended_at": "2099-01-01T09:00:00+02:00"},
+    {"completed_date": "2099-01-01"},
+    {"completed_date": "2024-05-11", "started_at": "2024-05-10T08:00:00+03:00"},
+    {"started_at": "2024-05-10T08:00:00+03:00", "ended_at": "2024-05-10T09:30:00+03:00", "duration_minutes": 80},
+]
+
+COMPLETE_INVALID_TIME_IDS = [
+    "naive_start",
+    "naive_end",
+    "start_at_lower_year_edge",
+    "start_at_upper_year_edge",
+    "end_at_lower_year_edge",
+    "end_at_upper_year_edge",
+    "end_without_start",
+    "end_before_start",
+    "end_equal_to_start",
+    "future_start",
+    "future_end",
+    "future_date",
+    "date_outside_start_day",
+    "duration_mismatch",
+]
+
+
+@pytest.mark.parametrize("body", COMPLETE_INVALID_TIME_CASES, ids=COMPLETE_INVALID_TIME_IDS)
+def test_complete_visit_rejects_invalid_times(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, body
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json=body)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+    assert fetch_visit_notes(migrated_cursor, visit_id) == []
+
+
+@pytest.mark.parametrize(
+    "duration_minutes",
+    [0, -5, 2147483648, "60", True],
+    ids=["zero", "negative", "above_int_max", "string", "bool"],
+)
+def test_complete_visit_rejects_invalid_duration(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, duration_minutes
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={"duration_minutes": duration_minutes})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+COMPLETE_INVALID_NOTE_CASES = [
+    ("note", "Bad\u0000note"),
+    ("note", "a" * 65536),
+    ("note", 123),
+]
+
+COMPLETE_INVALID_NOTE_IDS = ["null_character", "too_long", "not_string"]
+
+
+@pytest.mark.parametrize("field_name, value", COMPLETE_INVALID_NOTE_CASES, ids=COMPLETE_INVALID_NOTE_IDS)
+def test_complete_visit_rejects_invalid_note(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, field_name, value
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={field_name: value})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+    assert fetch_visit_notes(migrated_cursor, visit_id) == []
+
+
+def test_complete_visit_rejects_lone_surrogate_note(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    # json.dumps writes the lone surrogate as a JSON escape, so the raw
+    # request content contains the escape text.
+    with as_user(user_ids["worker"]):
+        response = api_client.post(
+            complete_url(visit_id),
+            content=json.dumps({"note": "\ud800"}),
+            headers={"Content-Type": "application/json"},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ["user_id", "updated_by_user_id", "status", "price", "distance_km", "client_id"],
+)
+def test_complete_visit_rejects_extra_fields(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, field_name
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+    extra_values = {
+        "user_id": user_ids["other_worker"],
+        "updated_by_user_id": user_ids["admin"],
+        "status": "cancelled",
+        "price": "10.00",
+        "distance_km": "1.00",
+        "client_id": 1,
+    }
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={field_name: extra_values[field_name]})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_complete_visit_rejects_missing_body(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id))
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_complete_visit_validation_error_does_not_echo_input(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(
+            complete_url(visit_id),
+            json={"duration_minutes": 0, "note": "Secret note text"},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert "Secret" not in response.text
+
+
+@pytest.mark.parametrize("visit_id", [999999, 2147483647])
+def test_complete_visit_missing_returns_404(
+    api_client, as_user, visits_api_database, user_ids, visit_id
+):
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json() == {"detail": "Visit not found"}
+
+
+def test_complete_visit_other_worker_gets_same_404_and_row_is_unchanged(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    other_visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["other_worker"])
+    before = fetch_visit_row(migrated_cursor, other_visit_id)
+    admin_id = user_ids["admin"]
+    other_worker_id = user_ids["other_worker"]
+
+    with as_user(user_ids["worker"]):
+        other_response = api_client.post(complete_url(other_visit_id), json={"note": "Stolen note"})
+        missing_response = api_client.post(complete_url(999999), json={"note": "Stolen note"})
+        overridden_response = api_client.post(
+            complete_url(other_visit_id),
+            json={"note": "Stolen note"},
+            params={"actor_user_id": admin_id, "user_id": other_worker_id, "role": "admin"},
+        )
+
+    assert other_response.status_code == status.HTTP_404_NOT_FOUND
+    assert other_response.json() == {"detail": "Visit not found"}
+    assert other_response.status_code == missing_response.status_code
+    assert other_response.text == missing_response.text
+    assert overridden_response.text == missing_response.text
+    assert fetch_visit_row(migrated_cursor, other_visit_id) == before
+    assert fetch_visit_notes(migrated_cursor, other_visit_id) == []
+
+
+@pytest.mark.parametrize("visit_id_text", ["0", "-1", "2147483648", "abc"], ids=["zero", "negative", "above_int_max", "text"])
+def test_complete_visit_rejects_invalid_id(
+    api_client, as_user, visits_api_database, user_ids, monkeypatch, visit_id_text
+):
+    block_complete_visit_call(monkeypatch)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(complete_url(visit_id_text), json={})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+
+
+def test_complete_visit_rolls_back_when_note_insert_fails(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, monkeypatch
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    def failing_note_insert(*args, **kwargs):
+        raise RuntimeError("Simulated note failure")
+
+    monkeypatch.setattr("carelog.services.visits.insert_visit_note", failing_note_insert)
+
+    with as_user(user_ids["worker"]):
+        with pytest.raises(RuntimeError):
+            api_client.post(complete_url(visit_id), json={"note": "Visit note"})
+
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+    assert fetch_visit_notes(migrated_cursor, visit_id) == []
+
+
+def test_complete_visit_unknown_user(
+    api_client, as_user, visits_api_database, user_ids
+):
+    unknown_user_id = max(user_ids.values()) + 1000
+
+    with as_user(unknown_user_id):
+        response = api_client.post(complete_url(1), json={})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"CARELOG_ENV": "production"}],
+    ids=["no_settings", "not_development"],
+)
+def test_complete_visit_unauthenticated(api_client, monkeypatch, settings):
+    def fixed_settings(path):
+        return settings
+
+    monkeypatch.setattr("carelog.api.dependencies.dotenv_values", fixed_settings)
+    block_complete_visit_call(monkeypatch)
+
+    response = api_client.post(complete_url(1), json={})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize("role", ["admin", "worker"])
+def test_complete_visit_inactive_user(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, role
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+    inactive_id = insert_user(migrated_cursor, f"inactive.complete.visit.{role}@example.com", role, False)
+
+    with as_user(inactive_id):
+        response = api_client.post(complete_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json() == {"detail": "Forbidden"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_completed_visit_leaves_planned_list_and_is_shown_by_id(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        complete_response = api_client.post(complete_url(visit_id), json={})
+        planned_response = api_client.get(PLANNED_VISITS_URL)
+        detail_response = api_client.get(visit_url(visit_id))
+
+    assert complete_response.status_code == status.HTTP_204_NO_CONTENT
+    assert planned_response.status_code == status.HTTP_200_OK
+    assert planned_response.json() == []
+    assert detail_response.status_code == status.HTTP_200_OK
+
+    body = detail_response.json()
+
+    assert body["id"] == visit_id
+    assert body["status"] == "completed"
+    assert body["completed_date"] == "2024-05-10"
+    assert body["duration_minutes"] is None
+    assert body["started_at"] is None
+    assert body["ended_at"] is None
+
+
+def test_complete_visit_openapi_contract(api_client):
+    document = api_client.get("/openapi.json").json()
+
+    operation = document["paths"]["/api/v1/visits/{visit_id}/complete"]["post"]
+    responses = operation["responses"]
+
+    assert operation["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitComplete"
+    }
+    assert "204" in responses
+    assert "content" not in responses["204"]
+    assert responses["401"]["description"] == "Authentication required"
+    assert responses["403"]["description"] == "Forbidden"
+    assert responses["404"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitNotFoundResponse"
+    }
     assert responses["422"]["description"] == "Invalid input"

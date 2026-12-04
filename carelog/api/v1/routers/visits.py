@@ -1,9 +1,12 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, Path, status
 
 from carelog.services.visits import (
     add_completed_visit,
     add_planned_visit,
+    complete_visit,
     get_planned_visits,
+    get_visit,
+    update_visit,
 )
 from carelog.api.errors import (
     AuthenticationRequiredResponse,
@@ -17,7 +20,11 @@ from carelog.api.v1.schemas.visits import (
     CompletedVisitCreate,
     PlannedVisitCreate,
     PlannedVisitResponse,
+    VisitComplete,
     VisitCreateResponse,
+    VisitNotFoundResponse,
+    VisitResponse,
+    VisitUpdate,
 )
 
 router = APIRouter()
@@ -117,3 +124,136 @@ def create_completed_visit(
     )
 
     return {"id": visit_id}
+
+
+# The routes with a visit ID are declared after the fixed paths above, so
+# that "planned" is never read as a visit ID.
+@router.get(
+    "/visits/{visit_id}",
+    response_model=VisitResponse,
+    status_code=status.HTTP_200_OK,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        404: {
+            "model": VisitNotFoundResponse,
+            "description": "Visit not found",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def get_visit_by_id(
+    visit_id: int = Path(gt=0, le=2147483647),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    # Another worker's visit gives the same 404 as a missing one.
+    visit = get_visit(
+        actor_user_id=actor_user_id,
+        visit_id=visit_id,
+    )
+
+    if visit is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Visit not found",
+        )
+
+    return visit
+
+
+@router.patch(
+    "/visits/{visit_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        404: {
+            "model": VisitNotFoundResponse | ServiceNotFoundResponse,
+            "description": "Visit or service not found",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def update_visit_by_id(
+    changes: VisitUpdate,
+    visit_id: int = Path(gt=0, le=2147483647),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    # A field left out keeps its value; only the given fields are updated.
+    update_data = changes.model_dump(exclude_unset=True)
+
+    updated = update_visit(
+        actor_user_id=actor_user_id,
+        visit_id=visit_id,
+        changes=update_data,
+    )
+
+    if updated is False:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Visit not found",
+        )
+
+    return None
+
+
+@router.post(
+    "/visits/{visit_id}/complete",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        404: {
+            "model": VisitNotFoundResponse,
+            "description": "Visit not found",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def complete_visit_by_id(
+    completion: VisitComplete,
+    visit_id: int = Path(gt=0, le=2147483647),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    completion_data = completion.model_dump()
+
+    completed = complete_visit(
+        actor_user_id=actor_user_id,
+        visit_id=visit_id,
+        **completion_data,
+    )
+
+    if completed is False:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Visit not found",
+        )
+
+    return None
