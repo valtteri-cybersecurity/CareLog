@@ -328,7 +328,7 @@ def get_overdue_planned_visits(
         reference_date = datetime.now(LOCAL_TIMEZONE).date()
 
     elif type(reference_date) is not date:
-        raise ValueError("Reference date must be a date")
+        raise InputValidationError("Reference date must be a date")
 
     overdue_visits = []
 
@@ -350,9 +350,9 @@ def get_overdue_planned_visits(
         elif visit["planned_week"] is not None:
 
             # Planned only for a week: late once the whole week has ended.
-            week_end = visit["planned_week"] + timedelta(days=6)
-
-            if week_end < reference_date:
+            # Written as a difference, because adding days to the last
+            # week of the calendar would raise OverflowError.
+            if reference_date - visit["planned_week"] > timedelta(days=6):
                 overdue_visits.append(visit)
 
     return overdue_visits

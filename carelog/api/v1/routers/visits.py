@@ -1,10 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
 from carelog.services.visits import (
     add_completed_visit,
     add_planned_visit,
     cancel_visit,
+    change_visit_worker,
     complete_visit,
+    get_client_visits,
     get_planned_visits,
     get_visit,
     update_visit,
@@ -27,6 +31,7 @@ from carelog.api.v1.schemas.visits import (
     VisitNotFoundResponse,
     VisitResponse,
     VisitUpdate,
+    VisitWorkerUpdate,
 )
 
 router = APIRouter()
@@ -301,3 +306,85 @@ def cancel_visit_by_id(
         )
 
     return None
+
+
+@router.patch(
+    "/visits/{visit_id}/worker",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        404: {
+            "model": VisitNotFoundResponse,
+            "description": "Visit not found",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def change_worker_of_visit(
+    change: VisitWorkerUpdate,
+    visit_id: int = Path(gt=0, le=2147483647),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    # Only an admin may do this; the service checks the role.
+    changed = change_visit_worker(
+        actor_user_id=actor_user_id,
+        visit_id=visit_id,
+        user_id=change.user_id,
+    )
+
+    if changed is False:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Visit not found",
+        )
+
+    return None
+
+
+@router.get(
+    "/clients/{client_id}/visits",
+    response_model=list[VisitResponse],
+    status_code=status.HTTP_200_OK,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+        422: {
+            "model": InvalidInputResponse,
+            "description": "Invalid input",
+        },
+    },
+)
+def list_client_visits(
+    client_id: int = Path(gt=0, le=2147483647),
+    visit_status: str | None = Query(default=None, alias="status"),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    actor_user_id: int = Depends(get_current_user_id),
+):
+    # A worker gets only their own visits of the client, an admin every
+    # worker's. As with the trips, an unknown client gives an empty list.
+    visits = get_client_visits(
+        actor_user_id=actor_user_id,
+        client_id=client_id,
+        status=visit_status,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    return visits

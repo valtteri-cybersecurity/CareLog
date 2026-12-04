@@ -75,6 +75,13 @@ class VisitCancel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class VisitWorkerUpdate(BaseModel):
+    # user_id is the new worker of the visit, never the caller.
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: StrictInt = Field(gt=0, le=MAX_INT_VALUE)
+
+
 class VisitCreateResponse(BaseModel):
     id: int
 
