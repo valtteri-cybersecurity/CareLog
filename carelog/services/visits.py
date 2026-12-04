@@ -2,6 +2,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from psycopg.errors import ForeignKeyViolation
+
 from carelog.database.postgres_connection import get_postgres_connection
 from carelog.database.repositories.cancel_visit import cancel_visit_record
 from carelog.database.repositories.complete_visit import complete_visit_record
@@ -17,6 +19,11 @@ from carelog.database.repositories.update_visit_worker import update_visit_worke
 from carelog.database.repositories.update_visit import (
     ALLOWED_FIELDS,
     update_visit_record,
+)
+from carelog.services.exceptions import (
+    ClientNotFoundError,
+    InputValidationError,
+    ServiceNotFoundError,
 )
 from carelog.services.price_validation import validate_price
 from carelog.services.trips import validate_distance_km
@@ -38,6 +45,9 @@ LOCAL_TIMEZONE = ZoneInfo("Europe/Helsinki")
 # Largest value of an INT column.
 MAX_INT_VALUE = 2147483647
 
+# The foreign key from visits.service_id to services.id
+VISIT_SERVICE_CONSTRAINT = "visits_service_id_fkey"
+
 
 def validate_duration_minutes(duration_minutes: int | None) -> int | None:
 
@@ -45,13 +55,13 @@ def validate_duration_minutes(duration_minutes: int | None) -> int | None:
         return None
 
     if type(duration_minutes) is not int:
-        raise ValueError("Duration must be an integer")
+        raise InputValidationError("Duration must be an integer")
 
     if duration_minutes <= 0:
-        raise ValueError("Duration must be positive")
+        raise InputValidationError("Duration must be positive")
 
     if duration_minutes > MAX_INT_VALUE:
-        raise ValueError("Duration exceeds database limit")
+        raise InputValidationError("Duration exceeds database limit")
 
     return duration_minutes
 
@@ -62,7 +72,7 @@ def validate_description(description: str | None) -> str | None:
         return None
 
     if not isinstance(description, str):
-        raise ValueError("Description must be a string")
+        raise InputValidationError("Description must be a string")
 
     reject_null_character(description, "Description")
 
@@ -73,8 +83,13 @@ def validate_description(description: str | None) -> str | None:
 
     # CareLog's own upper limit, 65535 bytes. A PostgreSQL TEXT column
     # itself has no practical size limit.
-    if len(description.encode("utf-8")) > 65535:
-        raise ValueError("Description is too long")
+    try:
+        encoded_description = description.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise InputValidationError("Description is not valid text") from error
+
+    if len(encoded_description) > 65535:
+        raise InputValidationError("Description is too long")
 
     return description
 
@@ -89,7 +104,7 @@ def validate_optional_note(note: str | None) -> str | None:
         return None
 
     if not isinstance(note, str):
-        raise ValueError("Note must be a string")
+        raise InputValidationError("Note must be a string")
 
     if not note.strip():
         return None
@@ -115,58 +130,66 @@ def validate_completed_times(
     if completed_date is not None:
 
         if type(completed_date) is not date:
-            raise ValueError("Completed date must be a date")
+            raise InputValidationError("Completed date must be a date")
 
     if ended_at is not None and started_at is None:
-        raise ValueError("End time requires a start time")
+        raise InputValidationError("End time requires a start time")
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     if started_at is not None:
 
         if not isinstance(started_at, datetime):
-            raise ValueError("Start time must be a datetime")
+            raise InputValidationError("Start time must be a datetime")
 
         if started_at.tzinfo is None or started_at.utcoffset() is None:
-            raise ValueError("Start time must include a time zone")
+            raise InputValidationError("Start time must include a time zone")
 
-        # The local calendar day of the start time
-        local_date = started_at.astimezone(LOCAL_TIMEZONE).date()
+        # The local calendar day of the start time. A time at the very
+        # edge of the supported years cannot be converted.
+        try:
+            local_date = started_at.astimezone(LOCAL_TIMEZONE).date()
+            utc_start = started_at.astimezone(timezone.utc)
+        except OverflowError as error:
+            raise InputValidationError("Start time is out of range") from error
 
         if completed_date is not None and completed_date != local_date:
-            raise ValueError("Completed date does not match start time")
+            raise InputValidationError("Completed date does not match start time")
 
         completed_date = local_date
 
         # Store in UTC with minute precision, so the times and the
         # duration always match.
-        started_at = started_at.astimezone(timezone.utc)
-        started_at = started_at.replace(tzinfo=None, second=0, microsecond=0)
+        started_at = utc_start.replace(tzinfo=None, second=0, microsecond=0)
 
         if started_at > now:
-            raise ValueError("Start time cannot be in the future")
+            raise InputValidationError("Start time cannot be in the future")
 
     if ended_at is not None:
 
         if not isinstance(ended_at, datetime):
-            raise ValueError("End time must be a datetime")
+            raise InputValidationError("End time must be a datetime")
 
         if ended_at.tzinfo is None or ended_at.utcoffset() is None:
-            raise ValueError("End time must include a time zone")
+            raise InputValidationError("End time must include a time zone")
 
-        ended_at = ended_at.astimezone(timezone.utc)
+        try:
+            ended_at = ended_at.astimezone(timezone.utc)
+        except OverflowError as error:
+            raise InputValidationError("End time is out of range") from error
+
         ended_at = ended_at.replace(tzinfo=None, second=0, microsecond=0)
 
         if ended_at <= started_at:
-            raise ValueError("End time must be after start time")
+            raise InputValidationError("End time must be after start time")
 
         if ended_at > now:
-            raise ValueError("End time cannot be in the future")
+            raise InputValidationError("End time cannot be in the future")
 
     today = datetime.now(LOCAL_TIMEZONE).date()
 
     if completed_date is not None and completed_date > today:
-        raise ValueError("Completed date cannot be in the future")
+        raise InputValidationError("Completed date cannot be in the future")
 
     duration_minutes = validate_duration_minutes(duration_minutes)
 
@@ -177,7 +200,7 @@ def validate_completed_times(
         calculated_minutes = int(time_difference.total_seconds() // 60)
 
         if duration_minutes is not None and duration_minutes != calculated_minutes:
-            raise ValueError("Duration does not match start and end time")
+            raise InputValidationError("Duration does not match start and end time")
 
         duration_minutes = calculated_minutes
 
@@ -211,56 +234,60 @@ def add_planned_visit(
     # The service foreign key checks that the service exists.
 
     if type(client_id) is not int:
-        raise ValueError("Client ID must be an integer")
+        raise InputValidationError("Client ID must be an integer")
 
     if client_id <= 0:
-        raise ValueError("Client ID must be positive")
+        raise InputValidationError("Client ID must be positive")
 
     if type(service_id) is not int:
-        raise ValueError("Service ID must be an integer")
+        raise InputValidationError("Service ID must be an integer")
 
     if service_id <= 0:
-        raise ValueError("Service ID must be positive")
+        raise InputValidationError("Service ID must be positive")
 
     # Schedule validation
     # A datetime is also a date in Python, so type() is used to reject it.
 
     if planned_week is None and planned_date is None and planned_at is None:
-        raise ValueError("Planned week, date or time is required")
+        raise InputValidationError("Planned week, date or time is required")
 
     if planned_week is not None:
 
         if type(planned_week) is not date:
-            raise ValueError("Planned week must be a date")
+            raise InputValidationError("Planned week must be a date")
 
         if planned_week.weekday() != 0:
-            raise ValueError("Planned week must be a Monday")
+            raise InputValidationError("Planned week must be a Monday")
 
     if planned_date is not None:
 
         if type(planned_date) is not date:
-            raise ValueError("Planned date must be a date")
+            raise InputValidationError("Planned date must be a date")
 
     if planned_at is not None:
 
         if not isinstance(planned_at, datetime):
-            raise ValueError("Planned time must be a datetime")
+            raise InputValidationError("Planned time must be a datetime")
 
         if planned_at.tzinfo is None or planned_at.utcoffset() is None:
-            raise ValueError("Planned time must include a time zone")
+            raise InputValidationError("Planned time must include a time zone")
 
-        # The local calendar day of the planned time
-        local_date = planned_at.astimezone(LOCAL_TIMEZONE).date()
+        # The local calendar day of the planned time. A time at the very
+        # edge of the supported years cannot be converted.
+        try:
+            local_date = planned_at.astimezone(LOCAL_TIMEZONE).date()
+            utc_time = planned_at.astimezone(timezone.utc)
+        except OverflowError as error:
+            raise InputValidationError("Planned time is out of range") from error
 
         if planned_date is not None and planned_date != local_date:
-            raise ValueError("Planned date does not match planned time")
+            raise InputValidationError("Planned date does not match planned time")
 
         planned_date = local_date
 
         # Store in UTC without time zone and seconds fractions.
         # A planned time does not need fractions of a second.
-        planned_at = planned_at.astimezone(timezone.utc)
-        planned_at = planned_at.replace(tzinfo=None, microsecond=0)
+        planned_at = utc_time.replace(tzinfo=None, microsecond=0)
 
     if planned_date is not None:
 
@@ -268,7 +295,7 @@ def add_planned_visit(
         week_start = planned_date - timedelta(days=planned_date.weekday())
 
         if planned_week is not None and planned_week != week_start:
-            raise ValueError("Planned week does not match planned date")
+            raise InputValidationError("Planned week does not match planned date")
 
         planned_week = week_start
 
@@ -281,10 +308,10 @@ def add_planned_visit(
     # Priority validation: 1 = urgent, 2 = normal, 3 = low
 
     if type(priority) is not int:
-        raise ValueError("Priority must be an integer")
+        raise InputValidationError("Priority must be an integer")
 
     if priority < 1 or priority > 3:
-        raise ValueError("Priority must be between 1 and 3")
+        raise InputValidationError("Priority must be between 1 and 3")
 
     # Description, hourly rate and note validation
 
@@ -312,10 +339,10 @@ def add_planned_visit(
         client = select_client(cursor, client_id, for_update=True)
 
         if client is None:
-            raise ValueError("Client not found")
+            raise ClientNotFoundError("Client not found")
 
         if client["archived_at"] is not None:
-            raise ValueError("Cannot add a visit for an archived client")
+            raise InputValidationError("Cannot add a visit for an archived client")
 
         # visits.price is the hourly rate of this visit. Without a given
         # rate, the current default rate of the service is copied, so a
@@ -327,21 +354,29 @@ def add_planned_visit(
             if service is not None:
                 price = service["default_hourly_rate"]
 
-        visit_id = insert_visit(
-            cursor,
-            worker_id,
-            actor["id"],
-            client_id,
-            service_id,
-            "planned",
-            priority,
-            planned_week,
-            planned_date,
-            planned_at,
-            planned_duration_minutes,
-            description,
-            price=price
-        )
+        try:
+            visit_id = insert_visit(
+                cursor,
+                worker_id,
+                actor["id"],
+                client_id,
+                service_id,
+                "planned",
+                priority,
+                planned_week,
+                planned_date,
+                planned_at,
+                planned_duration_minutes,
+                description,
+                price=price
+            )
+        except ForeignKeyViolation as error:
+            # Only a missing service is translated. Every other database
+            # error is passed on unchanged.
+            if error.diag.constraint_name != VISIT_SERVICE_CONSTRAINT:
+                raise
+
+            raise ServiceNotFoundError("Service not found") from error
 
         # The note is saved in the same transaction, so the visit and
         # the note are either both saved or both rolled back.
@@ -391,21 +426,21 @@ def add_completed_visit(
     # The service foreign key checks that the service exists.
 
     if type(client_id) is not int:
-        raise ValueError("Client ID must be an integer")
+        raise InputValidationError("Client ID must be an integer")
 
     if client_id <= 0:
-        raise ValueError("Client ID must be positive")
+        raise InputValidationError("Client ID must be positive")
 
     if type(service_id) is not int:
-        raise ValueError("Service ID must be an integer")
+        raise InputValidationError("Service ID must be an integer")
 
     if service_id <= 0:
-        raise ValueError("Service ID must be positive")
+        raise InputValidationError("Service ID must be positive")
 
     # Date, time and duration validation
 
     if completed_date is None and started_at is None:
-        raise ValueError("Completed date or start time is required")
+        raise InputValidationError("Completed date or start time is required")
 
     completed_date, duration_minutes, started_at, ended_at = validate_completed_times(
         completed_date,
@@ -439,10 +474,10 @@ def add_completed_visit(
         client = select_client(cursor, client_id, for_update=True)
 
         if client is None:
-            raise ValueError("Client not found")
+            raise ClientNotFoundError("Client not found")
 
         if client["archived_at"] is not None:
-            raise ValueError("Cannot add a visit for an archived client")
+            raise InputValidationError("Cannot add a visit for an archived client")
 
         # Without a given hourly rate, the current default rate of the
         # service is copied to the visit, as in add_planned_visit().
@@ -454,22 +489,30 @@ def add_completed_visit(
 
         # Planning fields stay NULL. Priority only matters for planning,
         # so the normal priority is stored.
-        visit_id = insert_visit(
-            cursor,
-            worker_id,
-            actor["id"],
-            client_id,
-            service_id,
-            "completed",
-            2,
-            description=description,
-            completed_date=completed_date,
-            started_at=started_at,
-            ended_at=ended_at,
-            duration_minutes=duration_minutes,
-            distance_km=distance_km,
-            price=price
-        )
+        try:
+            visit_id = insert_visit(
+                cursor,
+                worker_id,
+                actor["id"],
+                client_id,
+                service_id,
+                "completed",
+                2,
+                description=description,
+                completed_date=completed_date,
+                started_at=started_at,
+                ended_at=ended_at,
+                duration_minutes=duration_minutes,
+                distance_km=distance_km,
+                price=price
+            )
+        except ForeignKeyViolation as error:
+            # Only a missing service is translated. Every other database
+            # error is passed on unchanged.
+            if error.diag.constraint_name != VISIT_SERVICE_CONSTRAINT:
+                raise
+
+            raise ServiceNotFoundError("Service not found") from error
 
         # The note is saved in the same transaction as the visit.
         if note is not None:

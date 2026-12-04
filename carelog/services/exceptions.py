@@ -34,3 +34,8 @@ class InputValidationError(ValueError):
 # Raised when a record refers to a client that does not exist.
 class ClientNotFoundError(ValueError):
     pass
+
+
+# Raised when a record refers to a service that does not exist.
+class ServiceNotFoundError(ValueError):
+    pass
