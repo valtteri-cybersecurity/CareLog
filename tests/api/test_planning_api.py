@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -1313,3 +1313,608 @@ def test_summary_openapi_contract(api_client):
     assert responses["401"]["description"] == "Authentication required"
     assert responses["403"]["description"] == "Forbidden"
     assert responses["422"]["description"] == "Invalid input"
+
+
+# GET /planning/overdue
+
+
+OVERDUE_URL = "/api/v1/planning/overdue"
+
+# Fixed instants. Helsinki is UTC+2 in December, so the Helsinki midnight
+# of a day is 22:00 UTC of the day before.
+CLOCK_SATURDAY_MORNING = datetime(2026, 12, 5, 8, 0, tzinfo=timezone.utc)
+# Saturday 2026-12-05 00:30 Helsinki, but still 2026-12-04 in UTC
+CLOCK_HELSINKI_DATE_DIFFERS = datetime(2026, 12, 4, 22, 30, tzinfo=timezone.utc)
+# Monday 2026-12-07 00:05 Helsinki, still Sunday 2026-12-06 in UTC
+CLOCK_MONDAY_AFTER_MIDNIGHT = datetime(2026, 12, 6, 22, 5, tzinfo=timezone.utc)
+# Sunday 2026-12-06 21:00 Helsinki
+CLOCK_SUNDAY_EVENING = datetime(2026, 12, 6, 19, 0, tzinfo=timezone.utc)
+# Wednesday 2026-12-09 12:00 Helsinki
+CLOCK_MIDDAY_WEDNESDAY = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+# Friday 2027-01-01 00:30 Helsinki, still 2026-12-31 in UTC
+CLOCK_YEAR_BOUNDARY = datetime(2026, 12, 31, 22, 30, tzinfo=timezone.utc)
+
+
+class RealDatetimeMeta(type):
+    # The clock is replaced by a subclass of datetime. Its isinstance()
+    # check is passed on to the real datetime class.
+    def __instancecheck__(cls, instance):
+        return isinstance(instance, datetime)
+
+
+def make_fixed_clock(instant):
+    # Returns a datetime class whose now() always gives the same instant.
+
+    class FixedClockDatetime(datetime, metaclass=RealDatetimeMeta):
+
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return instant.replace(tzinfo=None)
+
+            return instant.astimezone(tz)
+
+    return FixedClockDatetime
+
+
+@pytest.fixture
+def set_overdue_clock(monkeypatch):
+
+    def apply_clock(instant):
+        monkeypatch.setattr("carelog.services.planning.datetime", make_fixed_clock(instant))
+
+    return apply_clock
+
+
+def block_overdue_service_call(monkeypatch):
+    def unexpected_service_call(*args, **kwargs):
+        pytest.fail("Service must not be called")
+
+    monkeypatch.setattr(
+        "carelog.api.v1.routers.planning.get_overdue_planned_visits",
+        unexpected_service_call,
+    )
+
+
+def get_overdue(api_client):
+    return api_client.get(OVERDUE_URL)
+
+
+def visits_by_id(visits):
+    found = {}
+
+    for visit in visits:
+        found[visit["id"]] = visit
+
+    return found
+
+
+def test_overdue_visit_field_set_has_only_approved_fields(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    insert_visit_row(
+        migrated_cursor,
+        user_ids["worker"],
+        planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+        planned_at=datetime(2026, 12, 2, 6, 0),
+        planned_duration_minutes=60,
+        description="Late visit",
+        price=Decimal("35.50"),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+
+    body = response.json()
+
+    assert len(body) == 1
+
+    visit = body[0]
+
+    assert set(visit) == EXPECTED_WEEK_VISIT_FIELDS
+
+    for field_name in FORBIDDEN_WEEK_VISIT_FIELDS:
+        assert field_name not in visit
+
+    assert visit["client_first_name"] == "Test"
+    assert visit["client_last_name"] == "Client"
+    assert visit["service_name"] == "Test service"
+    assert visit["user_id"] == user_ids["worker"]
+    assert visit["worker_display_name"] == "Test User"
+    assert visit["price"] == "35.50"
+
+
+def test_overdue_uses_helsinki_today_not_utc_date(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    # Helsinki is already Saturday 2026-12-05, UTC is still Friday.
+    set_overdue_clock(CLOCK_HELSINKI_DATE_DIFFERS)
+    late_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 4),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 5),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 6),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [late_id]
+
+
+def test_overdue_late_day_is_listed_and_future_day_is_not(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    late_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 7),
+        planned_date=date(2026, 12, 10),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [late_id]
+
+
+def test_overdue_visit_earlier_today_is_not_late(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    # The clock is 10:00 in Helsinki. Visits at 08:00 and 09:30 are earlier
+    # today, so they are not late. Times of day are not compared.
+    set_overdue_clock(CLOCK_SATURDAY_MORNING)
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 5), planned_at=datetime(2026, 12, 5, 6, 0),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 5), planned_at=datetime(2026, 12, 5, 7, 30),
+    )
+    late_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 4),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [late_id]
+
+
+def test_overdue_old_planned_at_uses_helsinki_day(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_SATURDAY_MORNING)
+    # Stored in UTC. 21:59 UTC is 23:59 Friday in Helsinki, so it is late.
+    # 22:00 UTC and 22:30 UTC are already Saturday in Helsinki, so they are not.
+    late_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_at=datetime(2026, 12, 4, 21, 59),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_at=datetime(2026, 12, 4, 22, 0),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_at=datetime(2026, 12, 4, 22, 30),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [late_id]
+
+
+def test_overdue_week_only_plan_is_late_after_monday_just_after_midnight(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    # Helsinki is Monday 00:05, so the week of 2026-11-30 has ended. In UTC
+    # it is still Sunday, so a UTC clock would not show this week as late.
+    set_overdue_clock(CLOCK_MONDAY_AFTER_MIDNIGHT)
+    earlier_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 23),
+    )
+    late_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 7),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [earlier_id, late_id]
+
+
+def test_overdue_week_only_plan_is_not_late_on_sunday_evening(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    # Sunday 21:00 in Helsinki: the Sunday of the week of 2026-11-30 has not
+    # passed yet. The week of 2026-11-23 has passed, so it is late.
+    set_overdue_clock(CLOCK_SUNDAY_EVENING)
+    earlier_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 23),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [earlier_id]
+
+
+def test_overdue_exact_day_wins_over_week(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    # Week passed, but the day is in the future: not late.
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 10),
+    )
+    # Week is the current one, but the day has passed: late.
+    current_week_day_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 7),
+        planned_date=date(2026, 12, 8),
+    )
+    # Week is the current one with no day: not late yet.
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 7),
+    )
+    # Week and day have passed: late.
+    past_day_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [past_day_id, current_week_day_id]
+
+
+def test_overdue_year_boundary_in_helsinki(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    # Helsinki is 2027-01-01 00:30, UTC is still 2026-12-31.
+    set_overdue_clock(CLOCK_YEAR_BOUNDARY)
+    # Week of 2026-12-21 ended on 2026-12-27: late.
+    late_week_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 21),
+    )
+    # Day 2026-12-31 has passed: late.
+    late_day_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 28),
+        planned_date=date(2026, 12, 31),
+    )
+    # Week of 2026-12-28 ends on 2027-01-03: not late.
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 28),
+    )
+    # 22:30 UTC on 2026-12-31 is already 2027-01-01 in Helsinki: not late.
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 28),
+        planned_at=datetime(2026, 12, 31, 22, 30),
+    )
+    # Today in Helsinki: not late.
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 12, 28),
+        planned_date=date(2027, 1, 1),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [late_week_id, late_day_id]
+
+
+def test_overdue_excludes_completed_and_cancelled(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    planned_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], status_value="completed",
+        planned_week=date(2026, 11, 30), planned_date=date(2026, 12, 2),
+        completed_date=date(2026, 12, 2),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], status_value="cancelled",
+        planned_week=date(2026, 11, 23),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+
+    body = response.json()
+
+    assert visit_ids_of(body) == [planned_id]
+    assert body[0]["status"] == "planned"
+
+
+def test_overdue_order_is_week_day_time_priority_and_id(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    # Helsinki is Monday 2026-12-07 00:05. All these visits are late.
+    set_overdue_clock(CLOCK_MONDAY_AFTER_MIDNIGHT)
+    week_only_earlier_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 23), priority=2,
+    )
+    week_only_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30), priority=1,
+    )
+    day_only_week_start_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 11, 30), priority=2,
+    )
+    day_only_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 1), priority=3,
+    )
+    timed_urgent_first_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 1), planned_at=datetime(2026, 12, 1, 6, 0), priority=1,
+    )
+    timed_urgent_second_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 1), planned_at=datetime(2026, 12, 1, 6, 0), priority=1,
+    )
+    timed_normal_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 1), planned_at=datetime(2026, 12, 1, 6, 0), priority=2,
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [
+        week_only_earlier_id,
+        week_only_id,
+        day_only_week_start_id,
+        day_only_id,
+        timed_urgent_first_id,
+        timed_urgent_second_id,
+        timed_normal_id,
+    ]
+
+
+def test_overdue_worker_sees_only_own_visits(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    own_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["other_worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [own_id]
+
+
+def test_overdue_admin_sees_all_workers_with_owner_and_display_name(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    set_display_name(migrated_cursor, user_ids["worker"], "Worker Name")
+    worker_visit_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    other_visit_id = insert_visit_row(
+        migrated_cursor, user_ids["other_worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+
+    with as_user(user_ids["admin"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+
+    found = visits_by_id(response.json())
+
+    assert set(found) == {worker_visit_id, other_visit_id}
+    assert found[worker_visit_id]["user_id"] == user_ids["worker"]
+    assert found[worker_visit_id]["worker_display_name"] == "Worker Name"
+    assert found[other_visit_id]["user_id"] == user_ids["other_worker"]
+    assert found[other_visit_id]["worker_display_name"] == "Test User"
+
+
+def test_overdue_query_parameters_cannot_widen_worker_access(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    own_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["other_worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    admin_id = user_ids["admin"]
+    other_worker_id = user_ids["other_worker"]
+
+    # The endpoint does not read these parameters, so the worker still gets
+    # only their own visit.
+    query_parameter_sets = [
+        {"user_id": other_worker_id},
+        {"actor_user_id": admin_id, "role": "admin"},
+        {"user_id": "not-a-number"},
+    ]
+
+    for params in query_parameter_sets:
+        with as_user(user_ids["worker"]):
+            response = api_client.get(OVERDUE_URL, params=params)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert visit_ids_of(response.json()) == [own_id]
+
+
+def test_overdue_empty_list_is_returned_with_200(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    # Another worker has an overdue visit. The worker has none, so the worker
+    # gets an empty list. The admin sees every worker's visits.
+    other_visit_id = insert_visit_row(
+        migrated_cursor, user_ids["other_worker"], planned_week=date(2026, 11, 30),
+    )
+
+    with as_user(user_ids["worker"]):
+        worker_response = get_overdue(api_client)
+
+    with as_user(user_ids["admin"]):
+        admin_response = get_overdue(api_client)
+
+    assert worker_response.status_code == status.HTTP_200_OK
+    assert worker_response.json() == []
+
+    assert admin_response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(admin_response.json()) == [other_visit_id]
+
+
+def test_overdue_empty_database_returns_empty_list_for_admin(
+    api_client, as_user, planning_api_database, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+
+    with as_user(user_ids["admin"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == []
+
+
+def test_overdue_week_only_plan_in_last_calendar_week_does_not_fail(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    # The week of 9999-12-27 is in the future. Adding days to it would
+    # overflow, so the difference is used instead.
+    set_overdue_clock(CLOCK_MONDAY_AFTER_MIDNIGHT)
+    overdue_id = insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(9999, 12, 27),
+    )
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert visit_ids_of(response.json()) == [overdue_id]
+
+
+def test_overdue_does_not_change_visit_rows(
+    api_client, as_user, planning_api_database, migrated_cursor, user_ids, set_overdue_clock
+):
+    set_overdue_clock(CLOCK_MIDDAY_WEDNESDAY)
+    insert_visit_row(
+        migrated_cursor, user_ids["worker"], planned_week=date(2026, 11, 30),
+        planned_date=date(2026, 12, 2),
+    )
+    visits_before = count_visits(migrated_cursor)
+
+    with as_user(user_ids["worker"]):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert count_visits(migrated_cursor) == visits_before
+
+
+def test_overdue_unknown_user(
+    api_client, as_user, planning_api_database, user_ids
+):
+    unknown_user_id = max(user_ids.values()) + 1000
+
+    with as_user(unknown_user_id):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"CARELOG_ENV": "production"}],
+    ids=["no_settings", "not_development"],
+)
+def test_overdue_unauthenticated(api_client, monkeypatch, settings):
+    def fixed_settings(path):
+        return settings
+
+    monkeypatch.setattr("carelog.api.dependencies.dotenv_values", fixed_settings)
+    block_overdue_service_call(monkeypatch)
+
+    response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize("role", ["admin", "worker"])
+def test_overdue_inactive_user(
+    api_client, as_user, planning_api_database, migrated_cursor, role
+):
+    inactive_id = insert_user(migrated_cursor, f"inactive.planning.overdue.{role}@example.com", role, False)
+
+    with as_user(inactive_id):
+        response = get_overdue(api_client)
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json() == {"detail": "Forbidden"}
+
+
+def test_overdue_openapi_contract(api_client):
+    document = api_client.get("/openapi.json").json()
+
+    operation = document["paths"][OVERDUE_URL]["get"]
+    responses = operation["responses"]
+
+    schema = responses["200"]["content"]["application/json"]["schema"]
+
+    assert schema["type"] == "array"
+    assert schema["items"] == {"$ref": "#/components/schemas/PlanningVisitResponse"}
+    assert responses["401"]["description"] == "Authentication required"
+    assert responses["403"]["description"] == "Forbidden"

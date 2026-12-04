@@ -39,3 +39,11 @@ class ClientNotFoundError(ValueError):
 # Raised when a record refers to a service that does not exist.
 class ServiceNotFoundError(ValueError):
     pass
+
+
+# Raised when the user chosen as the new worker of a record does not exist
+# or may not work. This is a problem of the input, not of the caller, so
+# it is an InputValidationError. It is also a PermissionError, so existing
+# code that catches that keeps working.
+class InvalidTargetUserError(InputValidationError, PermissionError):
+    pass

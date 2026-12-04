@@ -21,9 +21,14 @@ from carelog.database.repositories.update_visit import (
     update_visit_record,
 )
 from carelog.services.exceptions import (
+    AdminRequiredError,
     ClientNotFoundError,
+    InactiveUserError,
     InputValidationError,
+    InvalidTargetUserError,
+    InvalidUserRoleError,
     ServiceNotFoundError,
+    UserNotFoundError,
 )
 from carelog.services.price_validation import validate_price
 from carelog.services.trips import validate_distance_km
@@ -44,6 +49,9 @@ LOCAL_TIMEZONE = ZoneInfo("Europe/Helsinki")
 
 # Largest value of an INT column.
 MAX_INT_VALUE = 2147483647
+
+# The statuses of the visits table (CHECK constraint chk_visits_status)
+VISIT_STATUSES = ("planned", "completed", "cancelled")
 
 # The foreign key from visits.service_id to services.id
 VISIT_SERVICE_CONSTRAINT = "visits_service_id_fkey"
@@ -581,7 +589,10 @@ def get_visit(actor_user_id: int, visit_id: int) -> dict | None:
 def get_client_visits(
     actor_user_id: int,
     client_id: int,
-    user_id: int | None = None
+    user_id: int | None = None,
+    status: str | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None
 ) -> list[dict]:
 
     # A worker gets only their own visits of the client. An admin gets
@@ -599,10 +610,38 @@ def get_client_visits(
     # Visits of archived clients are returned too, so history is kept.
 
     if type(client_id) is not int:
-        raise ValueError("Client ID must be an integer")
+        raise InputValidationError("Client ID must be an integer")
 
     if client_id <= 0:
-        raise ValueError("Client ID must be positive")
+        raise InputValidationError("Client ID must be positive")
+
+    # Filter validation
+    # A datetime is also a date in Python, so type() is used to reject it.
+
+    if status is not None and status not in VISIT_STATUSES:
+        raise InputValidationError("Invalid visit status")
+
+    if start_date is not None and type(start_date) is not date:
+        raise InputValidationError("Start date must be a date")
+
+    if end_date is not None and type(end_date) is not date:
+        raise InputValidationError("End date must be a date")
+
+    if start_date is not None and end_date is not None:
+
+        if start_date > end_date:
+            raise InputValidationError("Start date cannot be after end date")
+
+    filters = {}
+
+    if status is not None:
+        filters["status"] = status
+
+    if start_date is not None:
+        filters["start_date"] = start_date
+
+    if end_date is not None:
+        filters["end_date"] = end_date
 
     # Database operation
 
@@ -616,7 +655,12 @@ def get_client_visits(
         actor = get_active_user(cursor, actor_user_id)
         owner_user_id = get_owner_filter(actor, user_id)
 
-        visits = select_client_visits(cursor, client_id, owner_user_id)
+        visits = select_client_visits(
+            cursor,
+            client_id,
+            owner_user_id,
+            **filters
+        )
 
         return visits
 
@@ -1225,12 +1269,15 @@ def change_visit_worker(actor_user_id: int, visit_id: int, user_id: int) -> bool
     validate_user_id(actor_user_id)
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
-    validate_user_id(user_id)
+    try:
+        validate_user_id(user_id)
+    except ValueError as error:
+        raise InvalidTargetUserError(str(error)) from error
 
     # Database operation
 
@@ -1246,9 +1293,14 @@ def change_visit_worker(actor_user_id: int, visit_id: int, user_id: int) -> bool
         actor = get_active_user(cursor, actor_user_id)
 
         if not is_admin(actor):
-            raise PermissionError("Only an admin can change the worker of a visit")
+            raise AdminRequiredError("Only an admin can change the worker of a visit")
 
-        worker_id = resolve_owner_id(cursor, actor, user_id)
+        # The actor is already checked, so these errors are about the new
+        # worker and must not look like a failed login of the actor.
+        try:
+            worker_id = resolve_owner_id(cursor, actor, user_id)
+        except (UserNotFoundError, InactiveUserError, InvalidUserRoleError) as error:
+            raise InvalidTargetUserError(str(error)) from error
 
         # The status is checked from the locked row. A completion that
         # started earlier has to finish first, and a completion that
@@ -1259,7 +1311,7 @@ def change_visit_worker(actor_user_id: int, visit_id: int, user_id: int) -> bool
             return False
 
         if visit["status"] != "planned":
-            raise ValueError("Only the worker of a planned visit can be changed")
+            raise InputValidationError("Only the worker of a planned visit can be changed")
 
         changed = update_visit_worker_record(
             cursor,

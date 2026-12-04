@@ -7,7 +7,10 @@ import pytest
 from fastapi import status
 
 from carelog.database.repositories.cancel_visit import cancel_visit_record
+from carelog.database.repositories.select_user import select_user as real_select_user
+from carelog.database.repositories.update_visit_worker import update_visit_worker_record
 from carelog.services.clients import archive_client
+from carelog.services.visit_notes import get_visit_notes
 from carelog.services.visits import add_completed_visit, add_planned_visit
 from tests.postgres_helpers import insert_client, insert_service, insert_user
 
@@ -4023,3 +4026,442 @@ def test_cancel_visit_openapi_contract(api_client):
         "$ref": "#/components/schemas/VisitNotFoundResponse"
     }
     assert responses["422"]["description"] == "Invalid input"
+
+
+# PATCH /visits/{visit_id}/worker
+
+
+def worker_url(visit_id):
+    return f"/api/v1/visits/{visit_id}/worker"
+
+
+def change_worker(api_client, visit_id, body):
+    return api_client.patch(worker_url(visit_id), json=body)
+
+
+def block_change_worker_call(monkeypatch):
+    def unexpected_service_call(*args, **kwargs):
+        pytest.fail("Service must not be called")
+
+    monkeypatch.setattr("carelog.api.v1.routers.visits.change_visit_worker", unexpected_service_call)
+
+
+@pytest.fixture
+def visit_notes_database(migrated_cursor, connect_to_test_postgres, monkeypatch):
+    database = migrated_cursor.connection.info.dbname
+
+    def get_test_connection():
+        return connect_to_test_postgres(database=database)
+
+    monkeypatch.setattr("carelog.services.visit_notes.get_postgres_connection", get_test_connection)
+
+
+def patch_target_role(monkeypatch, target_id, role):
+    # The database constraint allows only admin and worker. A role that is
+    # not allowed is simulated for the target user only; other users are read
+    # from the database as usual.
+    def select_user_with_role(cursor, user_id):
+        user = real_select_user(cursor, user_id)
+
+        if user is not None and user_id == target_id:
+            user = dict(user)
+            user["role"] = role
+
+        return user
+
+    monkeypatch.setattr("carelog.services.user_validation.select_user", select_user_with_role)
+
+
+def insert_visit_note(cursor, visit_id, content, author_id):
+    cursor.execute(
+        "INSERT INTO visit_notes (visit_id, content, created_by_user_id) VALUES (%s, %s, %s)",
+        (visit_id, content, author_id),
+    )
+
+
+def test_change_worker_admin_changes_only_owner_fields(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert response.content == b""
+
+    expected = dict(before)
+    expected["user_id"] = user_ids["other_worker"]
+    expected["updated_by_user_id"] = user_ids["admin"]
+
+    assert fetch_visit_row(migrated_cursor, visit_id) == expected
+
+
+def test_change_worker_to_admin_target_is_allowed(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["admin"]})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert fetch_visit_row(migrated_cursor, visit_id)["user_id"] == user_ids["admin"]
+
+
+def test_change_worker_to_same_worker_is_allowed_and_sets_updated_by(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["worker"]})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    expected = dict(before)
+    expected["updated_by_user_id"] = user_ids["admin"]
+
+    assert fetch_visit_row(migrated_cursor, visit_id) == expected
+
+
+def list_ids(visits):
+    ids = []
+
+    for visit in visits:
+        ids.append(visit["id"])
+
+    return ids
+
+
+def test_change_worker_moves_access_to_new_worker(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    with as_user(user_ids["other_worker"]):
+        new_detail = api_client.get(visit_url(visit_id))
+        new_planned = api_client.get(PLANNED_VISITS_URL)
+
+    with as_user(user_ids["worker"]):
+        old_detail = api_client.get(visit_url(visit_id))
+        old_planned = api_client.get(PLANNED_VISITS_URL)
+
+    assert new_detail.status_code == status.HTTP_200_OK
+    assert visit_id in list_ids(new_planned.json())
+
+    assert old_detail.status_code == status.HTTP_404_NOT_FOUND
+    assert old_detail.json() == {"detail": "Visit not found"}
+    assert visit_id not in list_ids(old_planned.json())
+
+
+@pytest.mark.parametrize("target", ["own", "other", "missing"], ids=["own_visit", "other_visit", "missing_visit"])
+def test_change_worker_by_worker_is_forbidden(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, target
+):
+    own_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    other_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["other_worker"])
+    own_before = fetch_visit_row(migrated_cursor, own_id)
+    other_before = fetch_visit_row(migrated_cursor, other_id)
+
+    visit_id = 999999
+    if target == "own":
+        visit_id = own_id
+    if target == "other":
+        visit_id = other_id
+
+    with as_user(user_ids["worker"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["worker"]})
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json() == {"detail": "Forbidden"}
+    assert fetch_visit_row(migrated_cursor, own_id) == own_before
+    assert fetch_visit_row(migrated_cursor, other_id) == other_before
+
+
+@pytest.mark.parametrize("case", ["nonexistent", "inactive", "invalid_role"], ids=["nonexistent", "inactive", "invalid_role"])
+def test_change_worker_rejects_invalid_target(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, monkeypatch, case
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    target_id = max(user_ids.values()) + 1000
+    if case == "inactive":
+        target_id = insert_user(migrated_cursor, "inactive.change.worker@example.com", "worker", False)
+    if case == "invalid_role":
+        target_id = user_ids["other_worker"]
+        patch_target_role(monkeypatch, target_id, "viewer")
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": target_id})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+@pytest.mark.parametrize("case", ["completed", "cancelled"], ids=["completed", "cancelled"])
+def test_change_worker_rejects_non_planned_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, case
+):
+    if case == "completed":
+        client_id = insert_client(migrated_cursor, user_ids["worker"])
+        service_id = insert_service(migrated_cursor, user_ids["worker"])
+        visit_id = add_completed_visit(
+            user_ids["worker"], client_id, service_id, completed_date=date(2024, 5, 10),
+        )
+    if case == "cancelled":
+        visit_id, _, _ = insert_planned_visit_row(
+            migrated_cursor, user_ids["worker"], "Cancelled", status_value="cancelled",
+            planned_week=date(2026, 12, 7),
+        )
+
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_change_worker_missing_visit_returns_404(
+    api_client, as_user, visits_api_database, user_ids
+):
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, 999999, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json() == {"detail": "Visit not found"}
+
+
+INVALID_WORKER_BODIES = [
+    ({}, "empty_object"),
+    ({"user_id": None}, "null"),
+    ({"user_id": "2"}, "string"),
+    ({"user_id": True}, "true"),
+    ({"user_id": False}, "false"),
+    ({"user_id": 0}, "zero"),
+    ({"user_id": -1}, "negative"),
+    ({"user_id": 2147483648}, "above_int_max"),
+    ({"user_id": 1.0}, "float"),
+    ({"user_id": 1.5}, "decimal"),
+    ({"user_id": [2]}, "list"),
+    ({"user_id": 2, "role": "admin"}, "extra_role"),
+    ({"user_id": 2, "actor_user_id": 1}, "extra_actor"),
+    ({"user_id": 2, "updated_by_user_id": 1}, "extra_updated_by"),
+    ("2", "json_string"),
+    ([2], "json_list"),
+]
+
+
+@pytest.mark.parametrize("body, case_id", INVALID_WORKER_BODIES)
+def test_change_worker_rejects_invalid_body(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, monkeypatch, body, case_id
+):
+    block_change_worker_call(monkeypatch)
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, body)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_change_worker_missing_body_is_rejected(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, monkeypatch
+):
+    block_change_worker_call(monkeypatch)
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = api_client.patch(worker_url(visit_id))
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+@pytest.mark.parametrize("visit_id_text", ["0", "-1", "2147483648", "abc"], ids=["zero", "negative", "above_int_max", "text"])
+def test_change_worker_rejects_invalid_path_id(
+    api_client, as_user, visits_api_database, user_ids, monkeypatch, visit_id_text
+):
+    block_change_worker_call(monkeypatch)
+
+    with as_user(user_ids["admin"]):
+        response = api_client.patch(
+            f"/api/v1/visits/{visit_id_text}/worker",
+            json={"user_id": user_ids["other_worker"]},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+
+
+def test_change_worker_unknown_user(
+    api_client, as_user, visits_api_database, user_ids
+):
+    unknown_user_id = max(user_ids.values()) + 1000
+
+    with as_user(unknown_user_id):
+        response = change_worker(api_client, 1, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"CARELOG_ENV": "production"}],
+    ids=["no_settings", "not_development"],
+)
+def test_change_worker_unauthenticated(api_client, monkeypatch, settings):
+    def fixed_settings(path):
+        return settings
+
+    monkeypatch.setattr("carelog.api.dependencies.dotenv_values", fixed_settings)
+    block_change_worker_call(monkeypatch)
+
+    response = change_worker(api_client, 1, {"user_id": 2})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize("role", ["admin", "worker"])
+def test_change_worker_inactive_actor(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, role
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+    inactive_id = insert_user(migrated_cursor, f"inactive.change.worker.{role}@example.com", role, False)
+
+    with as_user(inactive_id):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json() == {"detail": "Forbidden"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_change_worker_rolls_back_when_record_fails_after_update(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, monkeypatch
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    # The real record function runs first, so the worker is changed in the
+    # transaction. Then it fails, and the service must roll back.
+    def failing_record(*args, **kwargs):
+        update_visit_worker_record(*args, **kwargs)
+        raise RuntimeError("Simulated failure after update")
+
+    monkeypatch.setattr("carelog.services.visits.update_visit_worker_record", failing_record)
+
+    with as_user(user_ids["admin"]):
+        with pytest.raises(RuntimeError):
+            change_worker(api_client, visit_id, {"user_id": user_ids["other_worker"]})
+
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_change_worker_moves_note_visibility_to_new_worker(
+    api_client, as_user, visits_api_database, visit_notes_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    insert_visit_note(migrated_cursor, visit_id, "Note of the first worker", user_ids["worker"])
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    new_notes = get_visit_notes(user_ids["other_worker"], visit_id)
+    old_notes = get_visit_notes(user_ids["worker"], visit_id)
+
+    assert [note["content"] for note in new_notes] == ["Note of the first worker"]
+    assert old_notes == []
+
+
+def test_change_worker_keeps_expenses_and_trip_legs(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = scheduled_planned_visit(migrated_cursor, user_ids["worker"])
+    migrated_cursor.execute(
+        """
+        INSERT INTO expenses (visit_id, expense_date, amount, category, description, user_id, created_by_user_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
+        """,
+        (visit_id, date(2026, 12, 9), Decimal("10.00"), "company", "Parking", user_ids["worker"], user_ids["worker"]),
+    )
+    expense_id = migrated_cursor.fetchone()[0]
+    migrated_cursor.execute(
+        """
+        INSERT INTO visit_trip_legs (visit_id, position, start_location, destination, distance_km, created_by_user_id)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (visit_id, 1, "Home", "Client", Decimal("12.50"), user_ids["worker"]),
+    )
+
+    expense_query = "SELECT id, visit_id, user_id, created_by_user_id, amount FROM expenses WHERE id = %s"
+    leg_query = (
+        "SELECT visit_id, position, start_location, destination, distance_km, created_by_user_id "
+        "FROM visit_trip_legs WHERE visit_id = %s ORDER BY position"
+    )
+
+    migrated_cursor.execute(expense_query, (expense_id,))
+    expense_before = migrated_cursor.fetchall()
+    migrated_cursor.execute(leg_query, (visit_id,))
+    legs_before = migrated_cursor.fetchall()
+
+    with as_user(user_ids["admin"]):
+        response = change_worker(api_client, visit_id, {"user_id": user_ids["other_worker"]})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    migrated_cursor.execute(expense_query, (expense_id,))
+    expense_after = migrated_cursor.fetchall()
+    migrated_cursor.execute(leg_query, (visit_id,))
+    legs_after = migrated_cursor.fetchall()
+
+    assert expense_after == expense_before
+    assert expense_after[0][2] == user_ids["worker"]
+    assert legs_after == legs_before
+
+
+def test_change_worker_openapi_contract(api_client):
+    document = api_client.get("/openapi.json").json()
+
+    operation = document["paths"]["/api/v1/visits/{visit_id}/worker"]["patch"]
+    responses = operation["responses"]
+
+    assert operation["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitWorkerUpdate"
+    }
+    assert "204" in responses
+    assert "content" not in responses["204"]
+    assert responses["401"]["description"] == "Authentication required"
+    assert responses["403"]["description"] == "Forbidden"
+    assert responses["404"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitNotFoundResponse"
+    }
+    assert responses["422"]["description"] == "Invalid input"
+
+    component = document["components"]["schemas"]["VisitWorkerUpdate"]
+
+    assert component["required"] == ["user_id"]
+    assert component["additionalProperties"] is False

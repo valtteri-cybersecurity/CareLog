@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Query, status
 
 from carelog.services.planning import (
+    get_overdue_planned_visits,
     get_week_plan,
     get_week_report,
     get_week_start,
@@ -12,6 +13,7 @@ from carelog.api.errors import (
 )
 from carelog.api.dependencies import get_current_user_id
 from carelog.api.v1.schemas.planning import (
+    PlanningVisitResponse,
     WeekPlanResponse,
     WeekSummaryResponse,
 )
@@ -87,3 +89,26 @@ def get_weekly_summary(
     )
 
     return summary
+
+
+@router.get(
+    "/planning/overdue",
+    response_model=list[PlanningVisitResponse],
+    status_code=status.HTTP_200_OK,
+    responses={
+        401: {
+            "model": AuthenticationRequiredResponse,
+            "description": "Authentication required",
+        },
+        403: {
+            "model": ForbiddenResponse,
+            "description": "Forbidden",
+        },
+    },
+)
+def list_overdue_visits(actor_user_id: int = Depends(get_current_user_id)):
+    # Late compared with today in Helsinki. A worker gets their own
+    # visits, an admin the visits of every worker.
+    visits = get_overdue_planned_visits(actor_user_id=actor_user_id)
+
+    return visits
