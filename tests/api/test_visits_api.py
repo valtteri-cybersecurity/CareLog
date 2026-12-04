@@ -1,12 +1,12 @@
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from fastapi import status
 
+from carelog.database.repositories.cancel_visit import cancel_visit_record
 from carelog.services.clients import archive_client
 from carelog.services.visits import add_completed_visit, add_planned_visit
 from tests.postgres_helpers import insert_client, insert_service, insert_user
@@ -3086,13 +3086,40 @@ def test_complete_visit_default_day_from_planned_at_in_helsinki(
     assert after["duration_minutes"] is None
 
 
+# 2026-12-04 22:30 UTC is 2026-12-05 00:30 in Helsinki, so the UTC date
+# and the Helsinki date differ. The clock is fixed to this instant.
+FIXED_CLOCK_INSTANT = datetime(2026, 12, 4, 22, 30, tzinfo=timezone.utc)
+
+
+class RealDatetimeMeta(type):
+    # The service checks isinstance(value, datetime). A subclass alone
+    # would reject real datetime objects, so the check is passed on to
+    # the real datetime class.
+    def __instancecheck__(cls, instance):
+        return isinstance(instance, datetime)
+
+
+class FixedClockDatetime(datetime, metaclass=RealDatetimeMeta):
+
+    @classmethod
+    def now(cls, tz=None):
+        if tz is None:
+            return FIXED_CLOCK_INSTANT.replace(tzinfo=None)
+
+        return FIXED_CLOCK_INSTANT.astimezone(tz)
+
+
+@pytest.fixture
+def fixed_clock(monkeypatch):
+    monkeypatch.setattr("carelog.services.visits.datetime", FixedClockDatetime)
+
+
 def test_complete_visit_week_only_plan_uses_today(
-    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, fixed_clock
 ):
     visit_id, _, _ = insert_planned_visit_row(
         migrated_cursor, user_ids["worker"], "Week only", planned_week=date(2024, 5, 6)
     )
-    today = datetime.now(ZoneInfo("Europe/Helsinki")).date()
 
     with as_user(user_ids["worker"]):
         response = api_client.post(complete_url(visit_id), json={})
@@ -3101,8 +3128,9 @@ def test_complete_visit_week_only_plan_uses_today(
 
     after = fetch_visit_row(migrated_cursor, visit_id)
 
+    # Helsinki date of the fixed instant, not the UTC date (2026-12-04).
     assert after["status"] == "completed"
-    assert after["completed_date"] == today
+    assert after["completed_date"] == date(2026, 12, 5)
     assert after["duration_minutes"] is None
 
 
@@ -3635,6 +3663,358 @@ def test_complete_visit_openapi_contract(api_client):
     assert operation["requestBody"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/VisitComplete"
     }
+    assert "204" in responses
+    assert "content" not in responses["204"]
+    assert responses["401"]["description"] == "Authentication required"
+    assert responses["403"]["description"] == "Forbidden"
+    assert responses["404"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/VisitNotFoundResponse"
+    }
+    assert responses["422"]["description"] == "Invalid input"
+
+
+# POST /visits/{visit_id}/cancel
+
+
+def cancel_url(visit_id):
+    return f"/api/v1/visits/{visit_id}/cancel"
+
+
+def block_cancel_visit_call(monkeypatch):
+    def unexpected_service_call(*args, **kwargs):
+        pytest.fail("Service must not be called")
+
+    monkeypatch.setattr("carelog.api.v1.routers.visits.cancel_visit", unexpected_service_call)
+
+
+def test_cancel_visit_worker_cancels_own_planned_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(cancel_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert response.content == b""
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "status": "cancelled",
+        "updated_by_user_id": user_ids["worker"],
+    })
+
+    # The row stays. Only the status and the editor change.
+    assert after == expected
+    assert after["user_id"] == user_ids["worker"]
+    assert after["created_by_user_id"] == user_ids["worker"]
+    assert str(after["price"]) == "35.50"
+    assert after["planned_week"] == date(2024, 5, 6)
+    assert after["planned_date"] == date(2024, 5, 10)
+
+
+def test_cancel_visit_admin_cancels_any_worker_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["other_worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["admin"]):
+        response = api_client.post(cancel_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+    after = fetch_visit_row(migrated_cursor, visit_id)
+    expected = dict(before)
+    expected.update({
+        "status": "cancelled",
+        "updated_by_user_id": user_ids["admin"],
+    })
+
+    assert after == expected
+    assert after["user_id"] == user_ids["other_worker"]
+    assert after["created_by_user_id"] == user_ids["other_worker"]
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [{"json": {}}, {}],
+    ids=["empty_object", "no_body"],
+)
+def test_cancel_visit_accepts_empty_or_missing_body(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, request_kwargs
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(cancel_url(visit_id), **request_kwargs)
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert fetch_visit_row(migrated_cursor, visit_id)["status"] == "cancelled"
+
+
+def test_cancel_visit_keeps_notes(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+    visit_id = add_planned_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        planned_week=date(2024, 5, 6),
+        note="Keep this note",
+    )
+    notes_before = fetch_visit_notes(migrated_cursor, visit_id)
+
+    assert len(notes_before) == 1
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(cancel_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert fetch_visit_notes(migrated_cursor, visit_id) == notes_before
+
+
+def test_cancel_visit_second_cancel_is_rejected(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        first_response = api_client.post(cancel_url(visit_id), json={})
+
+    assert first_response.status_code == status.HTTP_204_NO_CONTENT
+
+    after_first = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        second_response = api_client.post(cancel_url(visit_id), json={})
+
+    assert second_response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert second_response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == after_first
+
+
+def test_cancel_visit_rejects_completed_visit(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    client_id = insert_client(migrated_cursor, user_ids["worker"])
+    service_id = insert_service(migrated_cursor, user_ids["worker"])
+    visit_id = add_completed_visit(
+        user_ids["worker"],
+        client_id,
+        service_id,
+        completed_date=date(2024, 5, 10),
+    )
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(cancel_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+@pytest.mark.parametrize("visit_id", [999999, 2147483647])
+def test_cancel_visit_missing_returns_404(
+    api_client, as_user, visits_api_database, user_ids, visit_id
+):
+    with as_user(user_ids["worker"]):
+        response = api_client.post(cancel_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json() == {"detail": "Visit not found"}
+
+
+def test_cancel_visit_other_worker_gets_same_404_and_row_is_unchanged(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    other_visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["other_worker"])
+    before = fetch_visit_row(migrated_cursor, other_visit_id)
+    admin_id = user_ids["admin"]
+    other_worker_id = user_ids["other_worker"]
+
+    with as_user(user_ids["worker"]):
+        other_response = api_client.post(cancel_url(other_visit_id), json={})
+        missing_response = api_client.post(cancel_url(999999), json={})
+        overridden_response = api_client.post(
+            cancel_url(other_visit_id),
+            json={},
+            params={"actor_user_id": admin_id, "user_id": other_worker_id, "role": "admin"},
+        )
+
+    assert other_response.status_code == status.HTTP_404_NOT_FOUND
+    assert other_response.json() == {"detail": "Visit not found"}
+    assert other_response.status_code == missing_response.status_code
+    assert other_response.text == missing_response.text
+    assert overridden_response.text == missing_response.text
+    assert fetch_visit_row(migrated_cursor, other_visit_id) == before
+
+
+@pytest.mark.parametrize("visit_id_text", ["0", "-1", "2147483648", "abc"], ids=["zero", "negative", "above_int_max", "text"])
+def test_cancel_visit_rejects_invalid_id(
+    api_client, as_user, visits_api_database, user_ids, monkeypatch, visit_id_text
+):
+    block_cancel_visit_call(monkeypatch)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(cancel_url(visit_id_text), json={})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ["user_id", "status", "reason"],
+)
+def test_cancel_visit_rejects_extra_fields(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, field_name
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    extra_values = {
+        "user_id": user_ids["other_worker"],
+        "status": "completed",
+        "reason": "Client is ill",
+    }
+    body = {field_name: extra_values[field_name]}
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        response = api_client.post(cancel_url(visit_id), json=body)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_cancel_visit_rolls_back_when_record_fails_after_update(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, monkeypatch
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+
+    # The real record function runs first, so the status is changed in the
+    # transaction. Then it fails, and the service must roll back.
+    def failing_record(*args, **kwargs):
+        cancel_visit_record(*args, **kwargs)
+        raise RuntimeError("Simulated failure after update")
+
+    monkeypatch.setattr("carelog.services.visits.cancel_visit_record", failing_record)
+
+    with as_user(user_ids["worker"]):
+        with pytest.raises(RuntimeError):
+            api_client.post(cancel_url(visit_id), json={})
+
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_cancel_visit_unknown_user(
+    api_client, as_user, visits_api_database, user_ids
+):
+    unknown_user_id = max(user_ids.values()) + 1000
+
+    with as_user(unknown_user_id):
+        response = api_client.post(cancel_url(1), json={})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"CARELOG_ENV": "production"}],
+    ids=["no_settings", "not_development"],
+)
+def test_cancel_visit_unauthenticated(api_client, monkeypatch, settings):
+    def fixed_settings(path):
+        return settings
+
+    monkeypatch.setattr("carelog.api.dependencies.dotenv_values", fixed_settings)
+    block_cancel_visit_call(monkeypatch)
+
+    response = api_client.post(cancel_url(1), json={})
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication required"}
+
+
+@pytest.mark.parametrize("role", ["admin", "worker"])
+def test_cancel_visit_inactive_user(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids, role
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+    before = fetch_visit_row(migrated_cursor, visit_id)
+    inactive_id = insert_user(migrated_cursor, f"inactive.cancel.visit.{role}@example.com", role, False)
+
+    with as_user(inactive_id):
+        response = api_client.post(cancel_url(visit_id), json={})
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json() == {"detail": "Forbidden"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == before
+
+
+def test_cancelled_visit_cannot_be_updated_or_completed(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        cancel_response = api_client.post(cancel_url(visit_id), json={})
+
+    assert cancel_response.status_code == status.HTTP_204_NO_CONTENT
+
+    after_cancel = fetch_visit_row(migrated_cursor, visit_id)
+
+    with as_user(user_ids["worker"]):
+        update_response = api_client.patch(visit_url(visit_id), json={"priority": 1})
+        complete_response = api_client.post(complete_url(visit_id), json={})
+
+    assert update_response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert update_response.json() == {"detail": "Invalid input"}
+    assert complete_response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert complete_response.json() == {"detail": "Invalid input"}
+    assert fetch_visit_row(migrated_cursor, visit_id) == after_cancel
+
+
+def test_cancelled_visit_leaves_planned_list_and_is_shown_by_id(
+    api_client, as_user, visits_api_database, migrated_cursor, user_ids
+):
+    visit_id, _, _ = past_planned_visit(migrated_cursor, user_ids["worker"])
+
+    with as_user(user_ids["worker"]):
+        cancel_response = api_client.post(cancel_url(visit_id), json={})
+        planned_response = api_client.get(PLANNED_VISITS_URL)
+        detail_response = api_client.get(visit_url(visit_id))
+
+    assert cancel_response.status_code == status.HTTP_204_NO_CONTENT
+    assert planned_response.status_code == status.HTTP_200_OK
+    assert planned_response.json() == []
+    assert detail_response.status_code == status.HTTP_200_OK
+
+    body = detail_response.json()
+
+    assert body["id"] == visit_id
+    assert body["status"] == "cancelled"
+    assert body["completed_date"] is None
+    assert body["started_at"] is None
+    assert body["ended_at"] is None
+    assert body["duration_minutes"] is None
+
+
+def test_cancel_visit_openapi_contract(api_client):
+    document = api_client.get("/openapi.json").json()
+
+    operation = document["paths"]["/api/v1/visits/{visit_id}/cancel"]["post"]
+    responses = operation["responses"]
+
+    # The body is optional.
+    assert operation.get("requestBody", {}).get("required", False) is False
     assert "204" in responses
     assert "content" not in responses["204"]
     assert responses["401"]["description"] == "Authentication required"

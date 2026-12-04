@@ -667,7 +667,8 @@ def get_planned_visits(actor_user_id: int, user_id: int | None = None) -> list[d
 def get_week_visits(
     actor_user_id: int,
     week_start: date,
-    user_id: int | None = None
+    user_id: int | None = None,
+    include_cancelled: bool = False
 ) -> list[dict]:
 
     # A worker gets only their own visits, an admin the visits of every
@@ -727,13 +728,20 @@ def get_week_visits(
         actor = get_active_user(cursor, actor_user_id)
         owner_user_id = get_owner_filter(actor, user_id)
 
+        # Cancelled visits are asked for only when they are needed.
+        options = {}
+
+        if include_cancelled:
+            options["include_cancelled"] = True
+
         visits = select_week_visits(
             cursor,
             week_start,
             next_week_start,
             week_start_utc,
             next_week_start_utc,
-            owner_user_id
+            owner_user_id,
+            **options
         )
 
         return visits
@@ -1153,10 +1161,10 @@ def cancel_visit(actor_user_id: int, visit_id: int) -> bool:
     # Visit ID validation
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
     # Database operation
     # The record function locks the row, checks the worker and that the
@@ -1172,12 +1180,17 @@ def cancel_visit(actor_user_id: int, visit_id: int) -> bool:
         actor = get_active_user(cursor, actor_user_id)
         owner_user_id = get_owner_filter(actor, None)
 
-        cancelled = cancel_visit_record(
-            cursor,
-            actor["id"],
-            visit_id,
-            owner_user_id
-        )
+        # The record function raises ValueError only when the status of
+        # the visit does not allow cancelling it.
+        try:
+            cancelled = cancel_visit_record(
+                cursor,
+                actor["id"],
+                visit_id,
+                owner_user_id
+            )
+        except ValueError as error:
+            raise InputValidationError(str(error)) from error
 
         connection.commit()
 
