@@ -13,6 +13,7 @@ from carelog.services.trips import (
     update_trip,
     validate_trip_leg,
 )
+from carelog.services.exceptions import ClientNotFoundError
 from tests.postgres_helpers import fake_active_user
 
 
@@ -171,12 +172,39 @@ def test_add_trip_rejects_missing_client(
     )
 
     # The foreign key must reject a client that does not exist
-    with pytest.raises(psycopg.IntegrityError):
+    with pytest.raises(ClientNotFoundError):
         add_trip(user_ids["worker"], 999999, "Koti", "Kauppa")
 
     cursor.execute("SELECT COUNT(*) FROM trips")
 
     assert cursor.fetchone()[0] == 0
+
+
+def test_add_trip_does_not_hide_other_foreign_key_errors(monkeypatch):
+    class FakeCursor:
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    def fail_insert(*args):
+        # Has no constraint name, so it is not the missing client.
+        raise psycopg.errors.ForeignKeyViolation("Simulated other foreign key")
+
+    monkeypatch.setattr("carelog.services.trips.get_postgres_connection", FakeConnection)
+    monkeypatch.setattr("carelog.services.trips.get_active_user", fake_active_user)
+    monkeypatch.setattr("carelog.services.trips.insert_trip", fail_insert)
+
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        add_trip(1, 1, "Koti", "Kauppa")
 
 
 def test_add_trip_rolls_back_on_error(
