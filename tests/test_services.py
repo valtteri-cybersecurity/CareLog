@@ -8,7 +8,7 @@ from carelog.services.services import (
     get_services,
     update_service,
 )
-from tests.postgres_helpers import fake_active_user
+from tests.postgres_helpers import fake_active_user, insert_user
 
 
 @pytest.fixture(autouse=True)
@@ -109,7 +109,7 @@ def test_add_service_saves_to_database(
     )
 
     service_id = add_service(
-        user_ids["worker"],
+        user_ids["admin"],
         "  Kaupassa käynti  ",
         "  Asiointiapu  ",
         Decimal("35.50")
@@ -152,7 +152,7 @@ def test_add_service_saves_null_values(
         get_test_connection
     )
 
-    service_id = add_service(user_ids["worker"], "Ulkoilu")
+    service_id = add_service(user_ids["admin"], "Ulkoilu")
 
     cursor.execute(
         """
@@ -205,12 +205,51 @@ def test_add_service_rolls_back_on_error(
     )
 
     with pytest.raises(RuntimeError):
-        add_service(user_ids["worker"], "Ulkoilu")
+        add_service(user_ids["admin"], "Ulkoilu")
 
     cursor.execute(
         "SELECT COUNT(*) FROM services WHERE name = %s",
         ("Ulkoilu",)
     )
+
+    assert cursor.fetchone()[0] == 0
+
+
+
+def test_add_service_rejects_worker(
+    postgres_cursor_with_clients_and_services,
+    user_ids,
+    connect_to_test_postgres,
+    monkeypatch
+):
+    # Regression test: only an admin may create services. Both workers
+    # are active, so an active worker must be rejected, and nothing may
+    # be saved.
+
+    cursor = postgres_cursor_with_clients_and_services
+
+    cursor.execute("SELECT current_database()")
+    database = cursor.fetchone()[0]
+
+    def get_test_connection():
+        return connect_to_test_postgres(database=database)
+
+    monkeypatch.setattr(
+        "carelog.services.services.get_postgres_connection",
+        get_test_connection
+    )
+
+    for worker_id in (user_ids["worker"], user_ids["other_worker"]):
+        with pytest.raises(PermissionError, match="Only an admin can create services"):
+            add_service(
+                worker_id,
+                "Ulkoilu",
+                "Asiointiapu",
+                Decimal("35.50")
+            )
+
+    # The rejected operations saved nothing
+    cursor.execute("SELECT COUNT(*) FROM services")
 
     assert cursor.fetchone()[0] == 0
 
@@ -846,13 +885,17 @@ def test_service_saves_creator_and_latest_editor(
         get_test_connection
     )
 
-    worker_id = user_ids["worker"]
     admin_id = user_ids["admin"]
 
-    service_id = add_service(worker_id, "Ulkoilu")
+    # Only an admin may create services, so the creator is an admin. A
+    # second admin keeps the creator and the latest editor distinct
+    # users, as the worker creator did before.
+    creator_id = insert_user(cursor, "creator.admin.test@example.com", "admin")
+
+    service_id = add_service(creator_id, "Ulkoilu")
 
     service = get_service(user_ids["worker"], service_id)
-    assert service["created_by_user_id"] == worker_id
+    assert service["created_by_user_id"] == creator_id
     assert service["updated_by_user_id"] is None
     created_updated_at = service["updated_at"]
 
@@ -860,7 +903,7 @@ def test_service_saves_creator_and_latest_editor(
 
     # get_services() returns the same user columns as get_service()
     service = get_services(user_ids["worker"])[0]
-    assert service["created_by_user_id"] == worker_id
+    assert service["created_by_user_id"] == creator_id
     assert service["updated_by_user_id"] == admin_id
     assert service["updated_at"] >= created_updated_at
 
@@ -884,7 +927,7 @@ def test_service_writes_reject_missing_and_inactive_users(
         get_test_connection
     )
 
-    service_id = add_service(user_ids["worker"], "Ulkoilu")
+    service_id = add_service(user_ids["admin"], "Ulkoilu")
     missing_id = user_ids["admin"] + user_ids["worker"] + 1000
 
     with pytest.raises(ValueError, match="User not found"):
