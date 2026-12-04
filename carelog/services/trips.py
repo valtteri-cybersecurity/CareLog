@@ -59,15 +59,15 @@ def validate_trip_leg(leg: dict) -> dict:
     # the visit are added later, when the legs are saved.
 
     if not isinstance(leg, dict):
-        raise ValueError("Trip leg must be a dictionary")
+        raise InputValidationError("Trip leg must be a dictionary")
 
     for field in TRIP_LEG_FIELDS:
         if field not in leg:
-            raise ValueError("Trip leg is missing a field")
+            raise InputValidationError("Trip leg is missing a field")
 
     for field in leg:
         if field not in TRIP_LEG_FIELDS:
-            raise ValueError("Invalid trip leg field")
+            raise InputValidationError("Invalid trip leg field")
 
     validated_leg = {}
 
@@ -77,17 +77,23 @@ def validate_trip_leg(leg: dict) -> dict:
         location = leg[field]
 
         if not isinstance(location, str):
-            raise ValueError("Location must be a string")
+            raise InputValidationError("Location must be a string")
 
         reject_null_character(location, "Location")
 
         location = location.strip()
 
+        # Text such as a lone surrogate cannot be saved to the database.
+        try:
+            location.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise InputValidationError("Location is not valid text") from error
+
         if not location:
-            raise ValueError("Location cannot be empty")
+            raise InputValidationError("Location cannot be empty")
 
         if len(location) > 255:
-            raise ValueError("Location cannot exceed 255 characters")
+            raise InputValidationError("Location cannot exceed 255 characters")
 
         validated_leg[field] = location
 
@@ -105,11 +111,11 @@ def leg_from_trip(trip: dict) -> dict:
     # the saved trip later never changes legs saved for visits.
 
     if not isinstance(trip, dict):
-        raise ValueError("Trip must be a dictionary")
+        raise InputValidationError("Trip must be a dictionary")
 
     for field in TRIP_LEG_FIELDS:
         if field not in trip:
-            raise ValueError("Trip is missing a field")
+            raise InputValidationError("Trip is missing a field")
 
     leg = {
         "start_location": trip["start_location"],
@@ -127,10 +133,10 @@ def validate_and_measure_trip(legs: list[dict]) -> tuple[list[dict], Decimal | N
     # unknown too and None is returned. 0 is a known distance.
 
     if type(legs) is not list:
-        raise ValueError("Trip legs must be a list")
+        raise InputValidationError("Trip legs must be a list")
 
     if not legs:
-        raise ValueError("A trip needs at least one leg")
+        raise InputValidationError("A trip needs at least one leg")
 
     validated_legs = []
     total_km = Decimal("0.00")
@@ -149,7 +155,7 @@ def validate_and_measure_trip(legs: list[dict]) -> tuple[list[dict], Decimal | N
 
     # The total must also fit in a DECIMAL(10,2) column
     if total_km > Decimal("99999999.99"):
-        raise ValueError("Total distance exceeds database limit")
+        raise InputValidationError("Total distance exceeds database limit")
 
     if distance_unknown:
         return validated_legs, None
