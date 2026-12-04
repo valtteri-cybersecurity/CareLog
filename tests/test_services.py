@@ -8,6 +8,7 @@ from carelog.services.services import (
     get_services,
     update_service,
 )
+from carelog.services.exceptions import AdminRequiredError, InputValidationError
 from tests.postgres_helpers import fake_active_user, insert_user
 
 
@@ -851,6 +852,95 @@ def test_update_service_closes_connection_on_error(monkeypatch):
 
     assert connection.test_cursor.closed is True
     assert connection.closed is True
+
+
+# API EXCEPTION CONTRACT TESTS
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"name": None},
+        {"name": ""},
+        {"name": 123},
+        {"field": "value"},
+        {"default_hourly_rate": Decimal("35.555")},
+    ],
+    ids=[
+        "empty-changes", "null-name", "empty-name", "numeric-name",
+        "unknown-field", "three-decimals-rate",
+    ],
+)
+def test_update_service_rejects_invalid_changes_as_input_validation_error(
+    changes
+):
+    # Every change validation failure of update_service must use
+    # InputValidationError, which the API layer maps to 422 without a
+    # generic ValueError handler.
+    with pytest.raises(InputValidationError):
+        update_service(1, 1, changes)
+
+
+def test_update_service_rate_change_requires_admin_error(
+    postgres_cursor_with_clients_and_services,
+    user_ids,
+    connect_to_test_postgres,
+    monkeypatch
+):
+    cursor = postgres_cursor_with_clients_and_services
+
+    cursor.execute("SELECT current_database()")
+    database = cursor.fetchone()[0]
+
+    def get_test_connection():
+        return connect_to_test_postgres(database=database)
+
+    monkeypatch.setattr(
+        "carelog.services.services.get_postgres_connection",
+        get_test_connection
+    )
+
+    cursor.execute(
+        """
+        INSERT INTO services (name, default_hourly_rate, created_by_user_id)
+        VALUES ('Kaupassa käynti', %s, %s)
+        RETURNING id
+        """,
+        (Decimal("35.50"), user_ids["admin"])
+    )
+    service_id = cursor.fetchone()[0]
+
+    # A worker may not change or clear the rate, and the rejection must
+    # use AdminRequiredError, which the API layer maps to 403. An
+    # unauthorized field rejects the whole update.
+    with pytest.raises(
+        AdminRequiredError, match="Only an admin can change the hourly rate"
+    ):
+        update_service(
+            user_ids["worker"], service_id, {"default_hourly_rate": None}
+        )
+
+    with pytest.raises(
+        AdminRequiredError, match="Only an admin can change the hourly rate"
+    ):
+        update_service(
+            user_ids["worker"],
+            service_id,
+            {"name": "Apteekkiasiointi", "default_hourly_rate": Decimal("40.25")}
+        )
+
+    # The rejected updates changed nothing
+    cursor.execute(
+        """
+        SELECT name, default_hourly_rate, updated_by_user_id
+        FROM services
+        WHERE id = %s
+        """,
+        (service_id,)
+    )
+
+    assert cursor.fetchone() == ("Kaupassa käynti", Decimal("35.50"), None)
 
 
 # USER TRACKING TESTS

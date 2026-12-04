@@ -199,34 +199,34 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
     # Changes validation
 
     if not isinstance(changes, dict):
-        raise ValueError("Changes must be a dictionary")
+        raise InputValidationError("Changes must be a dictionary")
 
     if not changes:
-        raise ValueError("No fields to update")
+        raise InputValidationError("No fields to update")
 
     validated_changes = {}
 
     for field, value in changes.items():
 
         if field not in ALLOWED_FIELDS:
-            raise ValueError("Invalid service field")
+            raise InputValidationError("Invalid service field")
 
         # Name validation
 
         if field == "name":
 
             if not isinstance(value, str):
-                raise ValueError("Service name must be a string")
+                raise InputValidationError("Service name must be a string")
 
             reject_null_character(value, "Service name")
 
             value = value.strip()
 
             if not value:
-                raise ValueError("Service name cannot be empty")
+                raise InputValidationError("Service name cannot be empty")
 
             if len(value) > 150:
-                raise ValueError("Service name cannot exceed 150 characters")
+                raise InputValidationError("Service name cannot exceed 150 characters")
 
             validated_changes[field] = value
             continue
@@ -238,7 +238,7 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
             if value is not None:
 
                 if not isinstance(value, str):
-                    raise ValueError("Description must be a string")
+                    raise InputValidationError("Description must be a string")
 
                 reject_null_character(value, "Description")
 
@@ -249,7 +249,7 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
 
                 # CareLog's own upper limit, as in add_service()
                 elif len(value.encode("utf-8")) > 65535:
-                    raise ValueError("Description is too long")
+                    raise InputValidationError("Description is too long")
 
             validated_changes[field] = value
             continue
@@ -272,7 +272,7 @@ def update_service(actor_user_id: int, service_id: int, changes: dict) -> bool:
         actor = get_active_user(cursor, actor_user_id)
 
         if "default_hourly_rate" in validated_changes and not is_admin(actor):
-            raise PermissionError("Only an admin can change the hourly rate")
+            raise AdminRequiredError("Only an admin can change the hourly rate")
 
         updated = update_service_record(
             cursor,

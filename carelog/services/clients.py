@@ -296,17 +296,17 @@ def update_client(actor_user_id: int, client_id: int, changes: dict) -> bool:
     # Changes validation
 
     if not isinstance(changes, dict):
-        raise ValueError("Changes must be a dictionary")
+        raise InputValidationError("Changes must be a dictionary")
 
     if not changes:
-        raise ValueError("No fields to update")
+        raise InputValidationError("No fields to update")
 
     validated_changes = {}
 
     for field, value in changes.items():
 
         if field not in ALLOWED_FIELDS:
-            raise ValueError("Invalid client field")
+            raise InputValidationError("Invalid client field")
 
         # Distance validation
 
@@ -325,14 +325,14 @@ def update_client(actor_user_id: int, client_id: int, changes: dict) -> bool:
         if field == "first_name" or field == "last_name":
 
             if not isinstance(value, str):
-                raise ValueError("Name must be a string")
+                raise InputValidationError("Name must be a string")
 
             reject_null_character(value, "Name")
 
             value = value.strip()
 
             if not value:
-                raise ValueError("Name cannot be empty")
+                raise InputValidationError("Name cannot be empty")
 
         # Optional fields
 
@@ -342,35 +342,35 @@ def update_client(actor_user_id: int, client_id: int, changes: dict) -> bool:
                 continue
 
             if not isinstance(value, str):
-                raise ValueError("Field must be a string")
+                raise InputValidationError("Field must be a string")
 
             reject_null_character(value, "Field")
 
             value = value.strip()
 
             if not value:
-                raise ValueError("Field cannot be spaces")
+                raise InputValidationError("Field cannot be spaces")
 
         # Length validation
 
         if len(value) > ALLOWED_FIELDS[field]:
-            raise ValueError("Field exceeds maximum length")
+            raise InputValidationError("Field exceeds maximum length")
 
         # Email validation
 
         if field == "email":
 
             if value.count("@") != 1:
-                raise ValueError("Invalid email address")
+                raise InputValidationError("Invalid email address")
 
             local, domain = value.split("@")
 
             if not local or not domain:
-                raise ValueError("Invalid email address")
+                raise InputValidationError("Invalid email address")
 
             for character in value:
                 if character.isspace():
-                    raise ValueError("Email cannot contain whitespace")
+                    raise InputValidationError("Email cannot contain whitespace")
 
         validated_changes[field] = value
 
@@ -386,7 +386,7 @@ def update_client(actor_user_id: int, client_id: int, changes: dict) -> bool:
         actor = get_active_user(cursor, actor_user_id)
 
         if not is_admin(actor):
-            raise PermissionError("Only an admin can update clients")
+            raise AdminRequiredError("Only an admin can update clients")
 
         updated = update_client_record(
             cursor,
@@ -440,7 +440,7 @@ def archive_client(actor_user_id: int, client_id: int) -> bool:
         actor = get_active_user(cursor, actor_user_id)
 
         if not is_admin(actor):
-            raise PermissionError("Only an admin can archive clients")
+            raise AdminRequiredError("Only an admin can archive clients")
 
         archived = archive_client_record(
             cursor,

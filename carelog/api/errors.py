@@ -52,6 +52,19 @@ class InvalidInputResponse(BaseModel):
     detail: Literal["Invalid input"]
 
 
+# Matches the body of the 401 responses of the API: the unauthenticated
+# dependency and the UserNotFoundError handler.
+class AuthenticationRequiredResponse(BaseModel):
+    detail: Literal["Authentication required"]
+
+
+# Matches the body of the 403 responses of the API: the forbidden
+# handler of InactiveUserError, InvalidUserRoleError and
+# AdminRequiredError.
+class ForbiddenResponse(BaseModel):
+    detail: Literal["Forbidden"]
+
+
 # Request and service validation errors share the same public response.
 async def input_validation_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Request rejected: %s", type(exc).__name__)

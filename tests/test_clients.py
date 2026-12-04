@@ -3,6 +3,7 @@ from decimal import Decimal
 import pytest
 
 from carelog.services.clients import add_client, get_client, get_clients, update_client, archive_client
+from carelog.services.exceptions import AdminRequiredError, InputValidationError
 from tests.postgres_helpers import fake_active_user
 
 
@@ -1922,3 +1923,113 @@ def test_add_client_saves_admin_as_creator(
     )
 
     assert cursor.fetchone() == (user_ids["admin"], None)
+
+
+# API EXCEPTION CONTRACT TESTS
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"first_name": None},
+        {"first_name": ""},
+        {"city": 123},
+        {"field": "value"},
+        {"email": "no-at-sign"},
+    ],
+    ids=[
+        "empty-changes", "null-first-name", "empty-first-name",
+        "numeric-city", "unknown-field", "invalid-email",
+    ],
+)
+def test_update_client_rejects_invalid_changes_as_input_validation_error(
+    changes
+):
+    # Every change validation failure of update_client must use
+    # InputValidationError, which the API layer maps to 422 without a
+    # generic ValueError handler.
+    with pytest.raises(InputValidationError):
+        update_client(1, 1, changes)
+
+
+def test_update_client_requires_admin_error(
+    postgres_cursor_with_clients,
+    user_ids,
+    connect_to_test_postgres,
+    monkeypatch
+):
+    cursor = postgres_cursor_with_clients
+
+    cursor.execute("SELECT current_database()")
+    database = cursor.fetchone()[0]
+
+    def get_test_connection():
+        return connect_to_test_postgres(database=database)
+
+    monkeypatch.setattr(
+        "carelog.services.clients.get_postgres_connection",
+        get_test_connection
+    )
+
+    client_id = add_client(user_ids["admin"], "Matti", "Virtanen")
+
+    # A worker may not update clients, and the rejection must use
+    # AdminRequiredError, which the API layer maps to 403.
+    with pytest.raises(
+        AdminRequiredError, match="Only an admin can update clients"
+    ):
+        update_client(user_ids["worker"], client_id, {"city": "Tampere"})
+
+    # The rejected update changed nothing
+    cursor.execute(
+        """
+        SELECT first_name, last_name, city, updated_by_user_id
+        FROM clients
+        WHERE id = %s
+        """,
+        (client_id,)
+    )
+
+    assert cursor.fetchone() == ("Matti", "Virtanen", None, None)
+
+
+def test_archive_client_requires_admin_error(
+    postgres_cursor_with_clients,
+    user_ids,
+    connect_to_test_postgres,
+    monkeypatch
+):
+    cursor = postgres_cursor_with_clients
+
+    cursor.execute("SELECT current_database()")
+    database = cursor.fetchone()[0]
+
+    def get_test_connection():
+        return connect_to_test_postgres(database=database)
+
+    monkeypatch.setattr(
+        "carelog.services.clients.get_postgres_connection",
+        get_test_connection
+    )
+
+    client_id = add_client(user_ids["admin"], "Matti", "Virtanen")
+
+    # A worker may not archive clients, and the rejection must use
+    # AdminRequiredError, which the API layer maps to 403.
+    with pytest.raises(
+        AdminRequiredError, match="Only an admin can archive clients"
+    ):
+        archive_client(user_ids["worker"], client_id)
+
+    # The rejected operation changed nothing
+    cursor.execute(
+        """
+        SELECT archived_at, updated_by_user_id
+        FROM clients
+        WHERE id = %s
+        """,
+        (client_id,)
+    )
+
+    assert cursor.fetchone() == (None, None)
