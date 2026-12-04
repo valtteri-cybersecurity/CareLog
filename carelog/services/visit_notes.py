@@ -4,6 +4,7 @@ from carelog.database.repositories.select_visit import select_visit
 from carelog.database.repositories.select_visit_notes import select_visit_notes
 from carelog.database.repositories.select_visit_note_history import select_visit_note_history
 from carelog.database.repositories.update_visit_note import update_visit_note_record
+from carelog.services.exceptions import InputValidationError
 from carelog.services.user_validation import (
     get_active_user,
     get_owner_filter,
@@ -18,7 +19,7 @@ def validate_note_content(content: str) -> str:
     # hold sensitive information about the client.
 
     if not isinstance(content, str):
-        raise ValueError("Note content must be a string")
+        raise InputValidationError("Note content must be a string")
 
     reject_null_character(content, "Note content")
 
@@ -27,12 +28,17 @@ def validate_note_content(content: str) -> str:
     content = content.strip()
 
     if not content:
-        raise ValueError("Note content cannot be empty")
+        raise InputValidationError("Note content cannot be empty")
 
     # CareLog's own upper limit, 65535 bytes. A PostgreSQL TEXT column
     # itself has no practical size limit.
-    if len(content.encode("utf-8")) > 65535:
-        raise ValueError("Note content is too long")
+    try:
+        encoded_content = content.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise InputValidationError("Note content is not valid text") from error
+
+    if len(encoded_content) > 65535:
+        raise InputValidationError("Note content is too long")
 
     return content
 
