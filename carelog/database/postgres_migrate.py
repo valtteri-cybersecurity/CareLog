@@ -19,6 +19,7 @@ from carelog.database.postgres_migrations import (
     v013_visit_note_history,
     v014_user_tracking,
     v015_note_history_clock,
+    v016_user_without_password,
 )
 
 
@@ -40,6 +41,7 @@ MIGRATIONS = [
     (13, "visit_note_history", v013_visit_note_history.upgrade),
     (14, None, v014_user_tracking.upgrade),
     (15, None, v015_note_history_clock.upgrade),
+    (16, None, v016_user_without_password.upgrade),
 ]
 
 
@@ -192,6 +194,13 @@ EXPECTED_V014_COLUMNS = {
 # Existing columns that migration v014 makes NOT NULL.
 EXPECTED_V014_NOT_NULL_COLUMNS = {
     "visit_note_history": ["edited_by_user_id"],
+}
+
+
+# Existing columns that migration v016 makes nullable.
+# Keep this definition consistent with v016_user_without_password.py.
+EXPECTED_V016_NULLABLE_COLUMNS = {
+    "users": ["password_hash"],
 }
 
 
@@ -507,6 +516,18 @@ def _validate_table_columns(cursor, table, applied_versions):
                 changed_columns.append((name, column_type, nullable, default))
 
             expected_columns = changed_columns
+
+    # Existing columns that v016 makes nullable
+    if 16 in applied_versions and table in EXPECTED_V016_NULLABLE_COLUMNS:
+        changed_columns = []
+
+        for name, column_type, nullable, default in expected_columns:
+            if name in EXPECTED_V016_NULLABLE_COLUMNS[table]:
+                nullable = "YES"
+
+            changed_columns.append((name, column_type, nullable, default))
+
+        expected_columns = changed_columns
 
     if columns != expected_columns:
         raise RuntimeError(f"Invalid columns in table: {table}")
