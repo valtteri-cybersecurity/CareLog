@@ -13,6 +13,7 @@ from carelog.database.repositories.update_expense import (
     select_expense_for_update,
     update_expense_record,
 )
+from carelog.services.exceptions import InputValidationError, VisitNotFoundError
 from carelog.services.user_validation import (
     get_active_user,
     get_owner_filter,
@@ -36,25 +37,25 @@ def validate_amount(amount: Decimal | int | float) -> Decimal:
     # Money is handled as Decimal, never rounded silently.
 
     if isinstance(amount, bool):
-        raise ValueError("Amount must be a number")
+        raise InputValidationError("Amount must be a number")
 
     if not isinstance(amount, (int, float, Decimal)):
-        raise ValueError("Amount must be a number")
+        raise InputValidationError("Amount must be a number")
 
     # str() keeps the value as written, for example 35.8 -> "35.8"
     amount = Decimal(str(amount))
 
     if not amount.is_finite():
-        raise ValueError("Amount must be finite")
+        raise InputValidationError("Amount must be finite")
 
     if amount <= 0:
-        raise ValueError("Amount must be positive")
+        raise InputValidationError("Amount must be positive")
 
     if amount > Decimal("99999999.99"):
-        raise ValueError("Amount exceeds database limit")
+        raise InputValidationError("Amount exceeds database limit")
 
     if amount != amount.quantize(Decimal("0.01")):
-        raise ValueError("Amount cannot exceed two decimal places")
+        raise InputValidationError("Amount cannot exceed two decimal places")
 
     return amount
 
@@ -62,12 +63,12 @@ def validate_amount(amount: Decimal | int | float) -> Decimal:
 def validate_category(category: str) -> str:
 
     if not isinstance(category, str):
-        raise ValueError("Category must be a string")
+        raise InputValidationError("Category must be a string")
 
     category = category.strip()
 
     if category not in ALLOWED_CATEGORIES:
-        raise ValueError("Category must be customer or company")
+        raise InputValidationError("Category must be customer or company")
 
     return category
 
@@ -77,12 +78,12 @@ def validate_expense_date(expense_date: date) -> date:
     # A datetime is also a date in Python, so type() is used to reject it.
 
     if type(expense_date) is not date:
-        raise ValueError("Expense date must be a date")
+        raise InputValidationError("Expense date must be a date")
 
     today = datetime.now(LOCAL_TIMEZONE).date()
 
     if expense_date > today:
-        raise ValueError("Expense date cannot be in the future")
+        raise InputValidationError("Expense date cannot be in the future")
 
     return expense_date
 
@@ -96,10 +97,10 @@ def validate_visit_id(visit_id: int | None) -> int | None:
         return None
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
     return visit_id
 
@@ -110,9 +111,15 @@ def validate_expense_description(description: str | None) -> str | None:
         return None
 
     if not isinstance(description, str):
-        raise ValueError("Description must be a string")
+        raise InputValidationError("Description must be a string")
 
     reject_null_character(description, "Description")
+
+    # Text such as a lone surrogate cannot be saved to the database.
+    try:
+        description.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise InputValidationError("Description is not valid text") from error
 
     description = description.strip()
 
@@ -120,7 +127,7 @@ def validate_expense_description(description: str | None) -> str | None:
         return None
 
     if len(description) > 255:
-        raise ValueError("Description cannot exceed 255 characters")
+        raise InputValidationError("Description cannot exceed 255 characters")
 
     return description
 
@@ -145,7 +152,7 @@ def check_visit_link(cursor, actor: dict, visit_id: int) -> None:
     )
 
     if visit is None:
-        raise ValueError("Visit not found")
+        raise VisitNotFoundError("Visit not found")
 
 
 def add_expense(
@@ -185,7 +192,7 @@ def add_expense(
 
     # A customer expense is linked to the client through the visit.
     if category == "customer" and visit_id is None:
-        raise ValueError("A customer expense requires a visit")
+        raise InputValidationError("A customer expense requires a visit")
 
     # Description validation
 
@@ -249,10 +256,10 @@ def get_expense(actor_user_id: int, expense_id: int) -> dict | None:
     # Expense ID validation
 
     if type(expense_id) is not int:
-        raise ValueError("Expense ID must be an integer")
+        raise InputValidationError("Expense ID must be an integer")
 
     if expense_id <= 0:
-        raise ValueError("Expense ID must be positive")
+        raise InputValidationError("Expense ID must be positive")
 
     # Database operation
     # The amount is returned as Decimal and the date as date,
@@ -296,10 +303,10 @@ def get_visit_expenses(actor_user_id: int, visit_id: int) -> list[dict]:
     # is an empty list. Expenses are returned for visits in any status.
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
     # Database operation
 
@@ -351,15 +358,15 @@ def get_expenses(
     # A datetime is also a date in Python, so type() is used to reject it.
 
     if start_date is not None and type(start_date) is not date:
-        raise ValueError("Start date must be a date")
+        raise InputValidationError("Start date must be a date")
 
     if end_date is not None and type(end_date) is not date:
-        raise ValueError("End date must be a date")
+        raise InputValidationError("End date must be a date")
 
     if start_date is not None and end_date is not None:
 
         if start_date > end_date:
-            raise ValueError("Start date cannot be after end date")
+            raise InputValidationError("Start date cannot be after end date")
 
     # Category validation
 
@@ -371,10 +378,10 @@ def get_expenses(
     if client_id is not None:
 
         if type(client_id) is not int:
-            raise ValueError("Client ID must be an integer")
+            raise InputValidationError("Client ID must be an integer")
 
         if client_id <= 0:
-            raise ValueError("Client ID must be positive")
+            raise InputValidationError("Client ID must be positive")
 
     # Database operation
 
@@ -420,26 +427,26 @@ def update_expense(actor_user_id: int, expense_id: int, changes: dict) -> bool:
     # Expense ID validation
 
     if type(expense_id) is not int:
-        raise ValueError("Expense ID must be an integer")
+        raise InputValidationError("Expense ID must be an integer")
 
     if expense_id <= 0:
-        raise ValueError("Expense ID must be positive")
+        raise InputValidationError("Expense ID must be positive")
 
     # Changes validation
     # The same rules as in add_expense() are used for every field.
 
     if not isinstance(changes, dict):
-        raise ValueError("Changes must be a dictionary")
+        raise InputValidationError("Changes must be a dictionary")
 
     if not changes:
-        raise ValueError("No fields to update")
+        raise InputValidationError("No fields to update")
 
     validated_changes = {}
 
     for field, value in changes.items():
 
         if field not in ALLOWED_FIELDS:
-            raise ValueError("Invalid expense field")
+            raise InputValidationError("Invalid expense field")
 
         if field == "expense_date":
             validated_changes[field] = validate_expense_date(value)
@@ -486,7 +493,7 @@ def update_expense(actor_user_id: int, expense_id: int, changes: dict) -> bool:
             visit_id = validated_changes["visit_id"]
 
         if category == "customer" and visit_id is None:
-            raise ValueError("A customer expense requires a visit")
+            raise InputValidationError("A customer expense requires a visit")
 
         # A new visit link follows the same rule as in add_expense(). The
         # expense row is locked first, then the visit row.
