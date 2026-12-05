@@ -74,6 +74,8 @@ def test_completion_and_clock_validation():
 
 def visit_row():
     return {
+        "unique_client_count": 2,
+        "value_duration_minutes": 60,
         "completed_visit_count": 2,
         "completed_minutes": 60,
         "completed_visits_without_duration": 1,
@@ -106,13 +108,15 @@ def install_source(monkeypatch, role="worker", visits=None, expenses=None, failu
             raise failure
         return {"id": actor_id, "role": role, "is_active": True}
 
-    def load_visits(actual_cursor, start, end, owner):
+    def load_visits(actual_cursor, start, end, owner, summary_only=False):
+        assert summary_only is True
         calls.append("visits")
         assert actual_cursor is cursor
         assert (start, end) == (date(2024, 2, 1), date(2024, 2, 29))
         return visits
 
-    def load_expenses(actual_cursor, start, end, owner):
+    def load_expenses(actual_cursor, start, end, owner, summary_only=False):
+        assert summary_only is True
         calls.append("expenses")
         assert actual_cursor is cursor
         assert (start, end) == (date(2024, 2, 1), date(2024, 2, 29))
@@ -167,8 +171,8 @@ def test_source_failure_is_not_converted_to_empty_result(monkeypatch):
 
 def test_totals_match_existing_aggregates_and_are_deterministic(monkeypatch):
     visits = [visit_row(), visit_row()]
-    expenses = [{"expense_count": 2, "total_amount": Decimal("0.10")},
-                {"expense_count": 1, "total_amount": Decimal("0.20")}]
+    expenses = [{"category": "company", "expense_count": 2, "total_amount": Decimal("0.10")},
+                {"category": "customer", "expense_count": 1, "total_amount": Decimal("0.20")}]
     install_source(monkeypatch, visits=visits, expenses=expenses)
     engine = ReportEngine(reporting_source.PostgresReportDataSource())
     result = engine.generate(request())

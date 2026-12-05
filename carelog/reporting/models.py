@@ -54,6 +54,7 @@ class ReportResult:
     service_value: Decimal
     expense_count: int
     total_amount: Decimal
+    metrics: dict | None = None
 
     def __post_init__(self):
         self.validate()
@@ -76,3 +77,38 @@ class ReportResult:
                 raise ValueError("Invalid report result")
         if not isinstance(self.period, ReportPeriod):
             raise ValueError("Invalid report result")
+        if (self.completed_visits_without_duration > self.completed_visit_count
+                or self.completed_visits_without_distance > self.completed_visit_count
+                or self.completed_visits_without_value > self.completed_visit_count
+                or self.planned_visits_without_duration > self.planned_visit_count):
+            raise ValueError("Inconsistent report result")
+        if self.metrics is not None:
+            from carelog.reporting.data_quality import MetricValue
+            from carelog.reporting.metrics import METRIC_REGISTRY
+
+            if type(self.metrics) is not dict or set(self.metrics) != set(METRIC_REGISTRY):
+                raise ValueError("Invalid report metrics")
+            for identifier, metric in self.metrics.items():
+                if type(metric) is not MetricValue or metric.unit != METRIC_REGISTRY[identifier].unit:
+                    raise ValueError("Invalid report metric")
+                metric.__post_init__()
+                if metric.value is not None:
+                    expected_type = int
+                    if METRIC_REGISTRY[identifier].data_type == "decimal":
+                        expected_type = Decimal
+                    if type(metric.value) is not expected_type:
+                        raise ValueError("Invalid report metric type")
+                    if metric.unit == "percent" and metric.value > 100:
+                        raise ValueError("Invalid report percentage")
+            base_fields = (
+                "completed_visit_count", "planned_visit_count", "cancelled_visit_count",
+                "completed_minutes", "planned_minutes", "distance_km", "service_value",
+                "expense_count",
+            )
+            for field in base_fields:
+                value = self.metrics[field].value
+                if value is not None and value != getattr(self, field):
+                    raise ValueError("Inconsistent report metric")
+            total_expenses = self.metrics["total_expenses"].value
+            if total_expenses is not None and total_expenses != self.total_amount:
+                raise ValueError("Inconsistent report metric")

@@ -109,8 +109,8 @@ def test_postgres_snapshot_survives_concurrent_write(report_database, user_ids, 
     insert_expense_row(cursor, worker, date(2026, 3, 5), Decimal("2.00"), "travel")
     original = reporting_source.select_visit_report_rows
 
-    def insert_after_visits(*args):
-        rows = original(*args)
+    def insert_after_visits(*args, **kwargs):
+        rows = original(*args, **kwargs)
         insert_report_visit(cursor, worker, service, "completed", completed_date=date(2026, 3, 6))
         insert_expense_row(cursor, worker, date(2026, 3, 6), Decimal("3.00"), "travel")
         return rows
