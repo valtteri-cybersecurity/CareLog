@@ -12,14 +12,21 @@ may import this module.
 from typing import NoReturn
 
 from carelog.security.dev_keyring import DEV_PROVIDER_ID
+from carelog.security.dev_keyring import KEY_NOT_AVAILABLE_ERROR
+from carelog.security.dev_keyring import DevKey
 from carelog.security.dev_keyring import DevKeyring
 from carelog.security.dev_keyring import check_keyring
-from carelog.security.dev_keyring import unwrap_with_keyring
+from carelog.security.dev_keyring import unwrap_for_rewrap
 from carelog.security.dev_keyring import wrap_with_key
+from carelog.security.errors import KeyUnavailableError
 from carelog.security.key_management import SECRET_CHANGE_ERROR
 from carelog.security.key_management import SECRET_COPY_ERROR
 from carelog.security.key_management import KeyContext
 from carelog.security.key_management import WrappedDataKey
+from carelog.security.key_management import check_key_context
+from carelog.security.key_management import check_wrapped_data_key
+
+APPROVALS_TYPE_ERROR = "approvals must be tuples"
 
 
 class DevMaintenanceKeyProvider:
@@ -28,12 +35,34 @@ class DevMaintenanceKeyProvider:
     The keyring has already checked that the environment is allowed.
     """
 
-    __slots__ = ("_keyring",)
+    __slots__ = ("_keyring", "_quarantine_sources", "_approved_replacements")
 
-    def __init__(self, *, keyring: DevKeyring) -> None:
+    def __init__(
+        self,
+        *,
+        keyring: DevKeyring,
+        quarantine_sources: tuple[tuple[str, int], ...] = (),
+        approved_replacements: tuple[
+            tuple[tuple[str, int], tuple[str, int]], ...
+        ] = (),
+    ) -> None:
+        """Create the provider.
+
+        quarantine_sources lists (kek_id, kek_version) pairs of quarantined
+        keys that may be rewrapped. approved_replacements lists (source,
+        destination) pairs of such pairs that may change the kek_id.
+        """
         check_keyring(keyring)
+        if type(quarantine_sources) is not tuple:
+            raise TypeError(APPROVALS_TYPE_ERROR)
+        if type(approved_replacements) is not tuple:
+            raise TypeError(APPROVALS_TYPE_ERROR)
         # object.__setattr__ is needed because __setattr__ below refuses.
         object.__setattr__(self, "_keyring", keyring)
+        object.__setattr__(self, "_quarantine_sources", quarantine_sources)
+        object.__setattr__(
+            self, "_approved_replacements", approved_replacements
+        )
 
     def __setattr__(self, name: str, value: object) -> NoReturn:
         # The value was checked in __init__, so no later change is allowed.
@@ -62,10 +91,65 @@ class DevMaintenanceKeyProvider:
     def rewrap_data_key(
         self, wrapped: WrappedDataKey, *, context: KeyContext
     ) -> WrappedDataKey:
-        """Wrap the same data key again with the active key version."""
-        # Unwrapping first applies every check to the old wrapped key.
-        plaintext_key = unwrap_with_keyring(self._keyring, wrapped, context)
-        # One purpose has only one kek_id, so the logical key stays the same.
+        """Wrap the same data key with the active version of the same key."""
+        plaintext_key = self._unwrap_source(wrapped, context)
         active_key = self._keyring.find_active_key(context.key_purpose)
+        if active_key.kek_id != wrapped.kek_id:
+            raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
+        if active_key.kek_version < wrapped.kek_version:
+            raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
 
         return wrap_with_key(active_key, plaintext_key, context)
+
+    def replace_data_key(
+        self,
+        wrapped: WrappedDataKey,
+        *,
+        context: KeyContext,
+        destination_kek_id: str,
+        destination_kek_version: int,
+    ) -> WrappedDataKey:
+        """Wrap the same data key with an approved replacement key."""
+        check_wrapped_data_key(wrapped)
+        check_key_context(context)
+        active_key = self._find_replacement(
+            wrapped, context, destination_kek_id, destination_kek_version
+        )
+        plaintext_key = self._unwrap_source(wrapped, context)
+
+        return wrap_with_key(active_key, plaintext_key, context)
+
+    def _find_replacement(
+        self,
+        wrapped: WrappedDataKey,
+        context: KeyContext,
+        destination_kek_id: str,
+        destination_kek_version: int,
+    ) -> DevKey:
+        """Return the destination key of an approved replacement or fail."""
+        active_key = self._keyring.find_active_key(context.key_purpose)
+        source = (wrapped.kek_id, wrapped.kek_version)
+        destination = (destination_kek_id, destination_kek_version)
+        if (active_key.kek_id, active_key.kek_version) != destination:
+            raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
+        if active_key.kek_id == wrapped.kek_id:
+            raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
+        if (source, destination) not in self._approved_replacements:
+            raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
+
+        return active_key
+
+    def _unwrap_source(
+        self, wrapped: WrappedDataKey, context: KeyContext
+    ) -> bytes:
+        """Return the data key of an allowed rewrap source."""
+        # Unwrapping first applies every check to the old wrapped key.
+        check_wrapped_data_key(wrapped)
+        source = (wrapped.kek_id, wrapped.kek_version)
+
+        return unwrap_for_rewrap(
+            self._keyring,
+            wrapped,
+            context,
+            is_quarantine_authorized=source in self._quarantine_sources,
+        )

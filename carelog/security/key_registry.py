@@ -21,6 +21,9 @@ Error contract, the same as in key_management.py:
     EncryptedDataError      stored key metadata is malformed
     KeyUnavailableError     a well-formed reference is unknown or unusable
 
+The key states are described in key_lifecycle.py. A purpose may have several
+kek_ids, but only one active entry in one registry.
+
 How the registry fields are meant:
 
     kek_version         the registry epoch of the CareLog application. It is not
@@ -55,6 +58,13 @@ from carelog.security.key_management import check_kek_version
 from carelog.security.key_management import check_key_context
 from carelog.security.key_management import check_key_purpose
 from carelog.security.key_management import check_provider_id
+from carelog.security.key_lifecycle import APPROVED_KEY_STATES
+from carelog.security.key_lifecycle import KEY_STATE_ACTIVE
+from carelog.security.key_lifecycle import KEY_STATE_DECRYPT_ONLY
+from carelog.security.key_lifecycle import KEY_STATE_DESTROYED
+from carelog.security.key_lifecycle import KEY_STATE_DISABLED
+from carelog.security.key_lifecycle import KEY_STATE_QUARANTINED
+from carelog.security.key_lifecycle import USABLE_KEY_STATES
 
 ENVIRONMENT_DEVELOPMENT = "development"
 ENVIRONMENT_TEST = "test"
@@ -72,23 +82,6 @@ APPROVED_ENVIRONMENTS = frozenset(
 # A context profile names the exact form of the encryption context of a key.
 CONTEXT_PROFILE_KMS_V1 = "kms-context-v1"
 APPROVED_CONTEXT_PROFILES = frozenset({CONTEXT_PROFILE_KMS_V1})
-
-# An active key creates new data keys and reads old ones. A decrypt-only key
-# only reads old ones. Disabled and retired keys cannot be used at all, but they
-# stay in the inventory.
-KEY_STATE_ACTIVE = "active"
-KEY_STATE_DECRYPT_ONLY = "decrypt-only"
-KEY_STATE_DISABLED = "disabled"
-KEY_STATE_RETIRED = "retired"
-APPROVED_KEY_STATES = frozenset(
-    {
-        KEY_STATE_ACTIVE,
-        KEY_STATE_DECRYPT_ONLY,
-        KEY_STATE_DISABLED,
-        KEY_STATE_RETIRED,
-    }
-)
-USABLE_KEY_STATES = frozenset({KEY_STATE_ACTIVE, KEY_STATE_DECRYPT_ONLY})
 
 # A backend reference is printable ASCII without spaces.
 MAX_BACKEND_REFERENCE_LENGTH = 2048
@@ -449,20 +442,34 @@ class KeyRegistry:
             raise ValueError(UNREGISTERED_ENTRY_ERROR)
         if entry.key_state not in USABLE_KEY_STATES:
             raise KeyUnavailableError(KEY_REFERENCE_UNAVAILABLE_ERROR)
-        if entry.key_purpose != context.key_purpose:
-            raise ValueError(CONTEXT_PURPOSE_ERROR)
 
-        # This context binds a wrapped key to a scope and a purpose. It does not
-        # by itself authorize a tenant. The application must still authorize the
-        # caller and take the scope id from trusted server state.
-        values = {
-            "app": ENCRYPTION_CONTEXT_APP,
-            "scope": context.scope_id.hex(),
-            "purpose": context.key_purpose,
-            "profile": entry.context_profile,
-        }
+        return encryption_context_values(context=context, entry=entry)
 
-        return MappingProxyType(values)
+
+def encryption_context_values(
+    *, context: KeyContext, entry: KeyEntry
+) -> Mapping[str, str]:
+    """Return the form of the KMS encryption context of a key.
+
+    This only builds the values and permits nothing. The caller must first have
+    checked that the key may be used.
+    """
+    check_key_context(context)
+    check_key_entry(entry)
+    if entry.key_purpose != context.key_purpose:
+        raise ValueError(CONTEXT_PURPOSE_ERROR)
+
+    # This context binds a wrapped key to a scope and a purpose. It does not by
+    # itself authorize a tenant. The application must still authorize the caller
+    # and take the scope id from trusted server state.
+    values = {
+        "app": ENCRYPTION_CONTEXT_APP,
+        "scope": context.scope_id.hex(),
+        "purpose": context.key_purpose,
+        "profile": entry.context_profile,
+    }
+
+    return MappingProxyType(values)
 
 
 def is_runtime_operation_allowed(

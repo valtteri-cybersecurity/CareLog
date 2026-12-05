@@ -68,7 +68,7 @@ def make_context(*, scope_id=SCOPE_ID, key_purpose=PURPOSE):
 def dev_key(
     kek_version,
     key_bytes=KEY_ONE,
-    retired=False,
+    key_state="active",
     key_purpose=PURPOSE,
     kek_id=KEK_ID,
 ):
@@ -77,7 +77,7 @@ def dev_key(
         kek_id=kek_id,
         kek_version=kek_version,
         key_bytes=key_bytes,
-        retired=retired,
+        key_state=key_state,
     )
 
 
@@ -140,8 +140,9 @@ DEV_KEY_BAD_ARGUMENTS = [
     ("bad-kek-id", {"kek_id": "Bad"}, ValueError),
     ("version-zero", {"kek_version": 0}, ValueError),
     ("version-bool", {"kek_version": True}, TypeError),
-    ("retired-int", {"retired": 0}, TypeError),
-    ("retired-none", {"retired": None}, TypeError),
+    ("state-int", {"key_state": 0}, TypeError),
+    ("state-none", {"key_state": None}, TypeError),
+    ("state-retired", {"key_state": "retired"}, ValueError),
 ]
 
 
@@ -179,7 +180,7 @@ def test_dev_key_is_keyword_only_and_defaults_to_active():
 
     key = dev_key(1)
 
-    assert key.retired is False
+    assert key.key_state == "active"
     assert key.key_purpose == PURPOSE
     assert key.kek_id == KEK_ID
     assert key.kek_version == 1
@@ -284,7 +285,7 @@ def test_keyring_subclass_is_refused_by_providers():
 
 
 def test_create_uses_the_highest_active_version():
-    provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    provider = make_provider(dev_key(1, KEY_ONE, key_state="decrypt-only"), dev_key(2, KEY_TWO))
 
     generated = km.create_checked_data_key(provider, context=CONTEXT)
 
@@ -298,7 +299,7 @@ def test_create_uses_the_highest_active_version():
 def test_old_version_still_unwraps_and_rewrap_moves_to_active_version():
     old_provider = make_provider(dev_key(1, KEY_ONE))
     generated = km.create_checked_data_key(old_provider, context=CONTEXT)
-    rotated_keys = (dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    rotated_keys = (dev_key(1, KEY_ONE, key_state="decrypt-only"), dev_key(2, KEY_TWO))
     rotated = make_provider(*rotated_keys)
     rotated_maintenance = make_maintenance(*rotated_keys)
 
@@ -318,7 +319,7 @@ def test_old_version_still_unwraps_and_rewrap_moves_to_active_version():
 def test_retired_old_version_fails_closed():
     old_provider = make_provider(dev_key(1, KEY_ONE))
     generated = km.create_checked_data_key(old_provider, context=CONTEXT)
-    keys = (dev_key(1, KEY_ONE, retired=True), dev_key(2, KEY_TWO))
+    keys = (dev_key(1, KEY_ONE, key_state="disabled"), dev_key(2, KEY_TWO))
     provider = make_provider(*keys)
     maintenance = make_maintenance(*keys)
 
@@ -338,7 +339,10 @@ def test_retired_highest_version_has_no_fallback_for_create_or_rewrap():
     old_wrapped = km.create_checked_data_key(old_provider, context=CONTEXT).wrapped
     new_provider = make_provider(dev_key(2, KEY_TWO))
     new_wrapped = km.create_checked_data_key(new_provider, context=CONTEXT).wrapped
-    keys = (dev_key(1, KEY_ONE), dev_key(2, KEY_TWO, retired=True))
+    keys = (
+        dev_key(1, KEY_ONE, key_state="decrypt-only"),
+        dev_key(2, KEY_TWO, key_state="disabled"),
+    )
     provider = make_provider(*keys)
     maintenance = make_maintenance(*keys)
 
@@ -356,7 +360,8 @@ def test_retired_highest_version_has_no_fallback_for_create_or_rewrap():
 
 def test_removed_version_is_unavailable_for_unwrap_and_rewrap():
     wrapped = km.create_checked_data_key(
-        make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO)), context=CONTEXT
+        make_provider(dev_key(1, KEY_ONE, key_state="decrypt-only"), dev_key(2, KEY_TWO)),
+        context=CONTEXT,
     ).wrapped
     provider = make_provider(dev_key(1, KEY_ONE))
     maintenance = make_maintenance(dev_key(1, KEY_ONE))
@@ -397,7 +402,7 @@ def test_each_purpose_uses_only_its_own_key():
 
 
 def test_keyring_keeps_several_versions_of_one_key():
-    keyring = make_keyring(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    keyring = make_keyring(dev_key(1, KEY_ONE, key_state="decrypt-only"), dev_key(2, KEY_TWO))
 
     assert len(keyring.keys) == 2
     assert keyring.keys[0].kek_version == 1
@@ -405,8 +410,20 @@ def test_keyring_keeps_several_versions_of_one_key():
 
 
 KEYRING_CONFLICTS = [
-    ("duplicate-version", (dev_key(1, KEY_ONE), dev_key(1, KEY_TWO))),
-    ("reused-key-bytes", (dev_key(1, KEY_ONE), dev_key(2, KEY_ONE))),
+    (
+        "duplicate-version",
+        (
+            dev_key(1, KEY_ONE),
+            dev_key(1, KEY_TWO, key_state="decrypt-only"),
+        ),
+    ),
+    (
+        "reused-key-bytes",
+        (
+            dev_key(1, KEY_ONE, key_state="decrypt-only"),
+            dev_key(2, KEY_ONE),
+        ),
+    ),
     (
         "reused-bytes-other-purpose",
         (
@@ -419,7 +436,7 @@ KEYRING_CONFLICTS = [
         (dev_key(1, KEY_ONE), dev_key(1, KEY_TWO, key_purpose=OTHER_PURPOSE)),
     ),
     (
-        "same-purpose-other-id",
+        "two-active-kek-ids",
         (dev_key(1, KEY_ONE), dev_key(1, KEY_TWO, kek_id=AUTH_KEK_ID)),
     ),
 ]
@@ -435,6 +452,16 @@ def test_conflicting_keyring_is_refused(keys):
         DevKeyring(environment="test", keys=keys)
 
     assert str(excinfo.value) == "invalid development keys"
+
+
+def test_two_kek_ids_with_one_decrypt_only_key_are_accepted():
+    keyring = make_keyring(
+        dev_key(1, KEY_ONE, key_state="decrypt-only"),
+        dev_key(1, KEY_TWO, kek_id=AUTH_KEK_ID),
+    )
+
+    assert len(keyring.keys) == 2
+    assert keyring.find_active_key(PURPOSE).kek_id == AUTH_KEK_ID
 
 
 # Scope and purpose binding
@@ -592,7 +619,7 @@ def test_every_extension_of_the_wrapped_key_is_rejected():
 
 
 def test_changed_key_version_is_rejected_when_the_version_exists():
-    provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    provider = make_provider(dev_key(1, KEY_ONE, key_state="decrypt-only"), dev_key(2, KEY_TWO))
     generated = km.create_checked_data_key(
         make_provider(dev_key(1, KEY_ONE)), context=CONTEXT
     )
@@ -679,7 +706,7 @@ def test_every_wrap_uses_a_fresh_nonce():
 
 
 def test_one_provider_pair_serves_many_threads():
-    keys = (dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    keys = (dev_key(1, KEY_ONE, key_state="decrypt-only"), dev_key(2, KEY_TWO))
     provider = make_provider(*keys)
     maintenance = make_maintenance(*keys)
     failures = []
@@ -730,12 +757,12 @@ GUARDED_ATTRIBUTES = [
     ("dev-key", "_kek_id"),
     ("dev-key", "_kek_version"),
     ("dev-key", "_key_bytes"),
-    ("dev-key", "_retired"),
+    ("dev-key", "_key_state"),
     ("dev-key", "key_purpose"),
     ("dev-key", "kek_id"),
     ("dev-key", "kek_version"),
     ("dev-key", "key_bytes"),
-    ("dev-key", "retired"),
+    ("dev-key", "key_state"),
     ("keyring", "_environment"),
     ("keyring", "_keys"),
     ("keyring", "environment"),
@@ -938,6 +965,12 @@ def test_import_scan_finds_environment_and_file_access():
         SECURITY_ROOT / "key_registry.py",
         SECURITY_ROOT / "key_maintenance_policy.py",
         SECURITY_ROOT / "envelope.py",
+        SECURITY_ROOT / "kms_key_provider.py",
+        SECURITY_ROOT / "key_lifecycle.py",
+        SECURITY_ROOT / "envelope_verifier.py",
+        SECURITY_ROOT / "key_rotation.py",
+        SECURITY_ROOT / "envelope_reseal.py",
+        SECURITY_ROOT / "key_retirement.py",
     ],
     ids=[
         "key-management",
@@ -948,6 +981,12 @@ def test_import_scan_finds_environment_and_file_access():
         "key-registry",
         "key-maintenance-policy",
         "envelope",
+        "kms-key-provider",
+        "key-lifecycle",
+        "envelope-verifier",
+        "key-rotation",
+        "envelope-reseal",
+        "key-retirement",
     ],
 )
 def test_key_management_modules_have_no_io_or_application_dependencies(path):
