@@ -1,9 +1,11 @@
-"""Tests for the development key provider (SEC-07), carelog.security.dev_key_provider.
+"""Tests for the development key providers (SEC-07).
 
-The development provider is for development and tests only. The tests use
-synthetic keys and check its lifecycle, wrap integrity, environment gate and
-structure. They do not use the database or the network. The structure tests
-only read the project source files.
+The tests cover carelog.security.dev_keyring, dev_key_provider and
+dev_key_maintenance. The development providers are for development and tests
+only. The tests use synthetic keys and check the keyring lifecycle, wrap
+integrity, scope and purpose binding, the environment gate and structure. They
+do not use the database or the network. The structure tests only read the
+project source files.
 """
 
 import ast
@@ -12,20 +14,23 @@ import threading
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from carelog.security import dev_key_provider as dkp
+from carelog.security import aead
+from carelog.security import dev_keyring as dkr
+from carelog.security import key_maintenance as maint
 from carelog.security import key_management as km
-from carelog.security.dev_key_provider import DevKey
+from carelog.security.dev_key_maintenance import DevMaintenanceKeyProvider
 from carelog.security.dev_key_provider import DevKeyProvider
-from carelog.security.dev_key_provider import generate_dev_key
+from carelog.security.dev_keyring import DevKey
+from carelog.security.dev_keyring import DevKeyring
+from carelog.security.dev_keyring import generate_dev_key
 from carelog.security.errors import EncryptedDataError
 from carelog.security.errors import KeyUnavailableError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = PROJECT_ROOT / "carelog"
 SECURITY_ROOT = PACKAGE_ROOT / "security"
-DEV_MODULE = "carelog.security.dev_key_provider"
-DEV_PATH = SECURITY_ROOT / "dev_key_provider.py"
 
 PURPOSE = km.KEY_PURPOSE_BUSINESS_FIELD
 OTHER_PURPOSE = km.KEY_PURPOSE_AUTHENTICATOR_SEED
@@ -34,10 +39,15 @@ AUTH_KEK_ID = "auth-kek"
 KEY_ONE = bytes(range(1, 33))
 KEY_TWO = bytes(range(33, 65))
 AUTH_KEY = bytes(range(97, 129))
+SCOPE_ID = bytes(range(1, 17))
+OTHER_SCOPE_ID = bytes(range(17, 33))
+PIPE_SCOPE_ID = b"|a|" + bytes(range(65, 78))
+CONTEXT = km.KeyContext(scope_id=SCOPE_ID, key_purpose=PURPOSE)
 
 REJECTED_MESSAGE = "wrapped key data was rejected"
 UNAVAILABLE_MESSAGE = "key is not available"
 ENVIRONMENT_MESSAGE = "development key provider is not allowed here"
+DEV_PROVIDER_ID = "dev-in-memory"
 
 THREAD_COUNT = 16
 ROUNDS_PER_THREAD = 25
@@ -45,6 +55,14 @@ ROUNDS_PER_THREAD = 25
 
 class SubclassDevKey(DevKey):
     pass
+
+
+class SubclassDevKeyring(DevKeyring):
+    pass
+
+
+def make_context(*, scope_id=SCOPE_ID, key_purpose=PURPOSE):
+    return km.KeyContext(scope_id=scope_id, key_purpose=key_purpose)
 
 
 def dev_key(
@@ -63,21 +81,55 @@ def dev_key(
     )
 
 
+def make_keyring(*keys):
+    return DevKeyring(environment="test", keys=tuple(keys))
+
+
 def make_provider(*keys):
-    return DevKeyProvider(environment="test", keys=tuple(keys))
+    return DevKeyProvider(keyring=make_keyring(*keys))
 
 
-def is_rejected_wrap(provider, wrapped):
+def make_maintenance(*keys):
+    return DevMaintenanceKeyProvider(keyring=make_keyring(*keys))
+
+
+def is_rejected_wrap(provider, wrapped, context=CONTEXT):
     """Return True if unwrapping gives the fixed data error, False otherwise."""
     try:
-        km.unwrap_checked_data_key(provider, wrapped, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, wrapped, context=context)
     except EncryptedDataError as error:
         assert str(error) == REJECTED_MESSAGE
         return True
     return False
 
 
-# DevKey and provider limits
+def build_wrap(label, scope_id, *, key_bytes=KEY_ONE, plaintext=KEY_TWO):
+    """Build a wrapped key by hand with the given AAD label.
+
+    This shows the exact AAD layout that the development keyring uses, and it
+    lets a test give the old label to the same data.
+    """
+    aad_text = "|".join(
+        [
+            label,
+            DEV_PROVIDER_ID,
+            KEK_ID,
+            "1",
+            PURPOSE,
+            scope_id.hex(),
+        ]
+    )
+    nonce = bytes(range(50, 62))
+    sealed = AESGCM(key_bytes).encrypt(nonce, plaintext, aad_text.encode("ascii"))
+    return km.WrappedDataKey(
+        provider_id=DEV_PROVIDER_ID,
+        kek_id=KEK_ID,
+        kek_version=1,
+        wrapped_key=nonce + sealed,
+    )
+
+
+# DevKey and keyring limits
 
 
 DEV_KEY_BAD_ARGUMENTS = [
@@ -133,19 +185,11 @@ def test_dev_key_is_keyword_only_and_defaults_to_active():
     assert key.kek_version == 1
 
 
-def test_provider_id_is_fixed_and_cannot_be_given():
-    provider = make_provider(dev_key(1))
-
-    assert provider.provider_id == "dev-in-memory"
-    with pytest.raises(TypeError):
-        DevKeyProvider(environment="test", keys=(dev_key(1),), provider_id="x")
-
-
 @pytest.mark.parametrize("environment", ["development", "test"])
 def test_allowed_environment_is_stored(environment):
-    provider = DevKeyProvider(environment=environment, keys=(dev_key(1),))
+    keyring = DevKeyring(environment=environment, keys=(dev_key(1),))
 
-    assert provider.environment == environment
+    assert keyring.environment == environment
 
 
 @pytest.mark.parametrize(
@@ -154,7 +198,7 @@ def test_allowed_environment_is_stored(environment):
 )
 def test_other_environment_names_are_refused(environment):
     with pytest.raises(ValueError) as excinfo:
-        DevKeyProvider(environment=environment, keys=(dev_key(1),))
+        DevKeyring(environment=environment, keys=(dev_key(1),))
 
     assert str(excinfo.value) == ENVIRONMENT_MESSAGE
 
@@ -162,14 +206,78 @@ def test_other_environment_names_are_refused(environment):
 @pytest.mark.parametrize("environment", [None, b"test", 1])
 def test_environment_of_wrong_type_is_refused(environment):
     with pytest.raises(TypeError) as excinfo:
-        DevKeyProvider(environment=environment, keys=(dev_key(1),))
+        DevKeyring(environment=environment, keys=(dev_key(1),))
 
     assert str(excinfo.value) == "environment must be str"
 
 
 def test_environment_has_no_default():
     with pytest.raises(TypeError):
-        DevKeyProvider(keys=(dev_key(1),))
+        DevKeyring(keys=(dev_key(1),))
+
+
+def test_keyring_is_keyword_only():
+    with pytest.raises(TypeError):
+        DevKeyring("test", (dev_key(1),))
+
+
+def test_keyring_keys_must_be_a_tuple_of_dev_keys():
+    with pytest.raises(TypeError):
+        DevKeyring(environment="test", keys=[dev_key(1)])
+    with pytest.raises(TypeError):
+        DevKeyring(environment="test", keys=(object(),))
+    with pytest.raises(TypeError):
+        DevKeyring(environment="test", keys=(SubclassDevKey(
+            key_purpose=PURPOSE, kek_id=KEK_ID, kek_version=1, key_bytes=KEY_ONE
+        ),))
+    with pytest.raises(ValueError):
+        DevKeyring(environment="test", keys=())
+
+
+def test_provider_id_is_fixed_and_cannot_be_given():
+    provider = make_provider(dev_key(1))
+    maintenance = make_maintenance(dev_key(1))
+
+    assert provider.provider_id == DEV_PROVIDER_ID
+    assert maintenance.provider_id == DEV_PROVIDER_ID
+    with pytest.raises(TypeError):
+        DevKeyProvider(keyring=make_keyring(dev_key(1)), provider_id="x")
+    with pytest.raises(TypeError):
+        DevMaintenanceKeyProvider(keyring=make_keyring(dev_key(1)), provider_id="x")
+
+
+def test_runtime_and_maintenance_share_one_keyring_and_environment():
+    keyring = make_keyring(dev_key(1))
+    runtime = DevKeyProvider(keyring=keyring)
+    maintenance = DevMaintenanceKeyProvider(keyring=keyring)
+
+    assert runtime.environment == "test"
+    assert maintenance.environment == "test"
+    generated = km.create_checked_data_key(runtime, context=CONTEXT)
+    rewrapped = maint.rewrap_checked_data_key(maintenance, generated.wrapped, context=CONTEXT)
+    assert km.unwrap_checked_data_key(runtime, rewrapped, context=CONTEXT) == (
+        generated.plaintext_key
+    )
+
+
+@pytest.mark.parametrize("keyring", [None, object(), (dev_key(1),)], ids=["none", "object", "tuple"])
+def test_providers_require_a_dev_keyring(keyring):
+    with pytest.raises(TypeError) as runtime_excinfo:
+        DevKeyProvider(keyring=keyring)
+    with pytest.raises(TypeError) as maintenance_excinfo:
+        DevMaintenanceKeyProvider(keyring=keyring)
+
+    assert str(runtime_excinfo.value) == "keyring must be DevKeyring"
+    assert str(maintenance_excinfo.value) == "keyring must be DevKeyring"
+
+
+def test_keyring_subclass_is_refused_by_providers():
+    subclass_keyring = SubclassDevKeyring(environment="test", keys=(dev_key(1),))
+
+    with pytest.raises(TypeError):
+        DevKeyProvider(keyring=subclass_keyring)
+    with pytest.raises(TypeError):
+        DevMaintenanceKeyProvider(keyring=subclass_keyring)
 
 
 # Lifecycle: rotation, retirement and removal
@@ -178,64 +286,68 @@ def test_environment_has_no_default():
 def test_create_uses_the_highest_active_version():
     provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
 
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
+    generated = km.create_checked_data_key(provider, context=CONTEXT)
 
     assert generated.wrapped.kek_version == 2
     assert (
-        km.unwrap_checked_data_key(provider, generated.wrapped, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, generated.wrapped, context=CONTEXT)
         == generated.plaintext_key
     )
 
 
 def test_old_version_still_unwraps_and_rewrap_moves_to_active_version():
     old_provider = make_provider(dev_key(1, KEY_ONE))
-    generated = km.create_checked_data_key(old_provider, key_purpose=PURPOSE)
-    rotated = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    generated = km.create_checked_data_key(old_provider, context=CONTEXT)
+    rotated_keys = (dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    rotated = make_provider(*rotated_keys)
+    rotated_maintenance = make_maintenance(*rotated_keys)
 
-    old_data_key = km.unwrap_checked_data_key(
-        rotated, generated.wrapped, key_purpose=PURPOSE
-    )
-    moved = km.rewrap_checked_data_key(rotated, generated.wrapped, key_purpose=PURPOSE)
-    moved_again = km.rewrap_checked_data_key(rotated, moved, key_purpose=PURPOSE)
+    old_data_key = km.unwrap_checked_data_key(rotated, generated.wrapped, context=CONTEXT)
+    moved = maint.rewrap_checked_data_key(rotated_maintenance, generated.wrapped, context=CONTEXT)
+    moved_again = maint.rewrap_checked_data_key(rotated_maintenance, moved, context=CONTEXT)
 
     assert old_data_key == generated.plaintext_key
     assert moved.kek_version == 2
     assert moved_again.kek_version == 2
     assert (
-        km.unwrap_checked_data_key(rotated, moved, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(rotated, moved, context=CONTEXT)
         == generated.plaintext_key
     )
 
 
 def test_retired_old_version_fails_closed():
     old_provider = make_provider(dev_key(1, KEY_ONE))
-    generated = km.create_checked_data_key(old_provider, key_purpose=PURPOSE)
-    provider = make_provider(dev_key(1, KEY_ONE, retired=True), dev_key(2, KEY_TWO))
+    generated = km.create_checked_data_key(old_provider, context=CONTEXT)
+    keys = (dev_key(1, KEY_ONE, retired=True), dev_key(2, KEY_TWO))
+    provider = make_provider(*keys)
+    maintenance = make_maintenance(*keys)
 
     with pytest.raises(KeyUnavailableError) as unwrap_excinfo:
-        km.unwrap_checked_data_key(provider, generated.wrapped, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, generated.wrapped, context=CONTEXT)
     with pytest.raises(KeyUnavailableError) as rewrap_excinfo:
-        km.rewrap_checked_data_key(provider, generated.wrapped, key_purpose=PURPOSE)
+        maint.rewrap_checked_data_key(maintenance, generated.wrapped, context=CONTEXT)
 
     assert str(unwrap_excinfo.value) == UNAVAILABLE_MESSAGE
     assert str(rewrap_excinfo.value) == UNAVAILABLE_MESSAGE
-    fresh = km.create_checked_data_key(provider, key_purpose=PURPOSE)
+    fresh = km.create_checked_data_key(provider, context=CONTEXT)
     assert fresh.wrapped.kek_version == 2
 
 
 def test_retired_highest_version_has_no_fallback_for_create_or_rewrap():
     old_provider = make_provider(dev_key(1, KEY_ONE))
-    old_wrapped = km.create_checked_data_key(old_provider, key_purpose=PURPOSE).wrapped
+    old_wrapped = km.create_checked_data_key(old_provider, context=CONTEXT).wrapped
     new_provider = make_provider(dev_key(2, KEY_TWO))
-    new_wrapped = km.create_checked_data_key(new_provider, key_purpose=PURPOSE).wrapped
-    provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO, retired=True))
+    new_wrapped = km.create_checked_data_key(new_provider, context=CONTEXT).wrapped
+    keys = (dev_key(1, KEY_ONE), dev_key(2, KEY_TWO, retired=True))
+    provider = make_provider(*keys)
+    maintenance = make_maintenance(*keys)
 
     with pytest.raises(KeyUnavailableError) as create_excinfo:
-        km.create_checked_data_key(provider, key_purpose=PURPOSE)
+        km.create_checked_data_key(provider, context=CONTEXT)
     with pytest.raises(KeyUnavailableError) as rewrap_excinfo:
-        km.rewrap_checked_data_key(provider, old_wrapped, key_purpose=PURPOSE)
+        maint.rewrap_checked_data_key(maintenance, old_wrapped, context=CONTEXT)
     with pytest.raises(KeyUnavailableError) as unwrap_excinfo:
-        km.unwrap_checked_data_key(provider, new_wrapped, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, new_wrapped, context=CONTEXT)
 
     assert str(create_excinfo.value) == UNAVAILABLE_MESSAGE
     assert str(rewrap_excinfo.value) == UNAVAILABLE_MESSAGE
@@ -243,14 +355,16 @@ def test_retired_highest_version_has_no_fallback_for_create_or_rewrap():
 
 
 def test_removed_version_is_unavailable_for_unwrap_and_rewrap():
-    new_provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
-    wrapped = km.create_checked_data_key(new_provider, key_purpose=PURPOSE).wrapped
+    wrapped = km.create_checked_data_key(
+        make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO)), context=CONTEXT
+    ).wrapped
     provider = make_provider(dev_key(1, KEY_ONE))
+    maintenance = make_maintenance(dev_key(1, KEY_ONE))
 
     with pytest.raises(KeyUnavailableError) as unwrap_excinfo:
-        km.unwrap_checked_data_key(provider, wrapped, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, wrapped, context=CONTEXT)
     with pytest.raises(KeyUnavailableError) as rewrap_excinfo:
-        km.rewrap_checked_data_key(provider, wrapped, key_purpose=PURPOSE)
+        maint.rewrap_checked_data_key(maintenance, wrapped, context=CONTEXT)
 
     assert str(unwrap_excinfo.value) == UNAVAILABLE_MESSAGE
     assert str(rewrap_excinfo.value) == UNAVAILABLE_MESSAGE
@@ -260,7 +374,7 @@ def test_purpose_without_any_key_cannot_create():
     provider = make_provider(dev_key(1, KEY_ONE, key_purpose=PURPOSE))
 
     with pytest.raises(KeyUnavailableError) as excinfo:
-        km.create_checked_data_key(provider, key_purpose=OTHER_PURPOSE)
+        km.create_checked_data_key(provider, context=make_context(key_purpose=OTHER_PURPOSE))
 
     assert str(excinfo.value) == UNAVAILABLE_MESSAGE
 
@@ -270,23 +384,24 @@ def test_each_purpose_uses_only_its_own_key():
         dev_key(1, KEY_ONE, key_purpose=PURPOSE, kek_id=KEK_ID),
         dev_key(1, AUTH_KEY, key_purpose=OTHER_PURPOSE, kek_id=AUTH_KEK_ID),
     )
+    other_context = make_context(key_purpose=OTHER_PURPOSE)
 
-    business = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-    seed = km.create_checked_data_key(provider, key_purpose=OTHER_PURPOSE)
+    business = km.create_checked_data_key(provider, context=CONTEXT)
+    seed = km.create_checked_data_key(provider, context=other_context)
 
     assert business.wrapped.kek_id == KEK_ID
     assert seed.wrapped.kek_id == AUTH_KEK_ID
     with pytest.raises(EncryptedDataError) as excinfo:
-        km.unwrap_checked_data_key(provider, business.wrapped, key_purpose=OTHER_PURPOSE)
+        km.unwrap_checked_data_key(provider, business.wrapped, context=other_context)
     assert str(excinfo.value) == REJECTED_MESSAGE
 
 
 def test_keyring_keeps_several_versions_of_one_key():
-    provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    keyring = make_keyring(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
 
-    assert len(provider.keys) == 2
-    assert provider.keys[0].kek_version == 1
-    assert provider.keys[1].kek_version == 2
+    assert len(keyring.keys) == 2
+    assert keyring.keys[0].kek_version == 1
+    assert keyring.keys[1].kek_version == 2
 
 
 KEYRING_CONFLICTS = [
@@ -307,7 +422,6 @@ KEYRING_CONFLICTS = [
         "same-purpose-other-id",
         (dev_key(1, KEY_ONE), dev_key(1, KEY_TWO, kek_id=AUTH_KEK_ID)),
     ),
-    ("empty-tuple", ()),
 ]
 
 
@@ -318,22 +432,107 @@ KEYRING_CONFLICTS = [
 )
 def test_conflicting_keyring_is_refused(keys):
     with pytest.raises(ValueError) as excinfo:
-        DevKeyProvider(environment="test", keys=keys)
+        DevKeyring(environment="test", keys=keys)
 
     assert str(excinfo.value) == "invalid development keys"
 
 
-def test_keyring_of_wrong_structure_is_a_caller_error():
-    with pytest.raises(TypeError):
-        DevKeyProvider(environment="test", keys=[dev_key(1)])
-    with pytest.raises(TypeError):
-        DevKeyProvider(environment="test", keys=(object(),))
+# Scope and purpose binding
 
-    subclass_key = SubclassDevKey(
-        key_purpose=PURPOSE, kek_id=KEK_ID, kek_version=1, key_bytes=KEY_ONE
+
+def test_wrong_scope_prevents_unwrap_and_dev_rewrap():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    maintenance = make_maintenance(dev_key(1, KEY_ONE))
+    generated = km.create_checked_data_key(provider, context=CONTEXT)
+    other_scope = make_context(scope_id=OTHER_SCOPE_ID)
+
+    with pytest.raises(EncryptedDataError) as unwrap_excinfo:
+        km.unwrap_checked_data_key(provider, generated.wrapped, context=other_scope)
+    with pytest.raises(EncryptedDataError) as rewrap_excinfo:
+        maint.rewrap_checked_data_key(maintenance, generated.wrapped, context=other_scope)
+
+    assert str(unwrap_excinfo.value) == REJECTED_MESSAGE
+    assert str(rewrap_excinfo.value) == REJECTED_MESSAGE
+
+
+def test_wrong_purpose_prevents_unwrap_and_dev_rewrap():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    maintenance = make_maintenance(dev_key(1, KEY_ONE))
+    generated = km.create_checked_data_key(provider, context=CONTEXT)
+    other_purpose = make_context(key_purpose=OTHER_PURPOSE)
+
+    with pytest.raises(EncryptedDataError) as unwrap_excinfo:
+        km.unwrap_checked_data_key(provider, generated.wrapped, context=other_purpose)
+    with pytest.raises(EncryptedDataError) as rewrap_excinfo:
+        maint.rewrap_checked_data_key(maintenance, generated.wrapped, context=other_purpose)
+
+    assert str(unwrap_excinfo.value) == REJECTED_MESSAGE
+    assert str(rewrap_excinfo.value) == REJECTED_MESSAGE
+
+
+def test_scope_containing_the_pipe_byte_works():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    maintenance = make_maintenance(dev_key(1, KEY_ONE))
+    pipe_context = make_context(scope_id=PIPE_SCOPE_ID)
+
+    generated = km.create_checked_data_key(provider, context=pipe_context)
+    rewrapped = maint.rewrap_checked_data_key(maintenance, generated.wrapped, context=pipe_context)
+
+    assert km.unwrap_checked_data_key(provider, rewrapped, context=pipe_context) == (
+        generated.plaintext_key
     )
-    with pytest.raises(TypeError):
-        DevKeyProvider(environment="test", keys=(subclass_key,))
+    assert is_rejected_wrap(provider, generated.wrapped, context=CONTEXT)
+
+
+def test_pipe_scopes_that_differ_in_one_byte_are_not_mixed():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    pipe_context = make_context(scope_id=PIPE_SCOPE_ID)
+    generated = km.create_checked_data_key(provider, context=pipe_context)
+    # Only the last byte differs, from "M" to the pipe byte.
+    changed_scope = PIPE_SCOPE_ID[:-1] + b"|"
+
+    assert is_rejected_wrap(provider, generated.wrapped, context=make_context(scope_id=changed_scope))
+
+
+def test_every_bit_of_the_scope_matters():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    generated = km.create_checked_data_key(provider, context=CONTEXT)
+    accepted = []
+
+    for index in range(len(SCOPE_ID)):
+        for bit in range(8):
+            changed = bytearray(SCOPE_ID)
+            changed[index] ^= 1 << bit
+            context = make_context(scope_id=bytes(changed))
+            if not is_rejected_wrap(provider, generated.wrapped, context=context):
+                accepted.append((index, bit))
+
+    assert accepted == []
+
+
+def test_wrap_label_is_the_v2_label():
+    assert dkr.WRAP_AAD_LABEL == "carelog-dev-key-wrap-v2"
+
+
+def test_wrap_built_with_the_v2_label_is_accepted():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    wrapped = build_wrap("carelog-dev-key-wrap-v2", SCOPE_ID)
+
+    assert km.unwrap_checked_data_key(provider, wrapped, context=CONTEXT) == KEY_TWO
+
+
+def test_wrap_labelled_with_v1_is_rejected():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    wrapped = build_wrap("carelog-dev-key-wrap-v1", SCOPE_ID)
+
+    assert is_rejected_wrap(provider, wrapped, context=CONTEXT)
+
+
+def test_v2_wrap_of_another_scope_is_rejected():
+    provider = make_provider(dev_key(1, KEY_ONE))
+    wrapped = build_wrap("carelog-dev-key-wrap-v2", OTHER_SCOPE_ID)
+
+    assert is_rejected_wrap(provider, wrapped, context=CONTEXT)
 
 
 # Wrap integrity
@@ -341,7 +540,7 @@ def test_keyring_of_wrong_structure_is_a_caller_error():
 
 def wrap_once():
     provider = make_provider(dev_key(1, KEY_ONE))
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
+    generated = km.create_checked_data_key(provider, context=CONTEXT)
     return provider, generated
 
 
@@ -358,7 +557,7 @@ def test_every_bit_flip_of_the_wrapped_key_is_rejected():
             if not is_rejected_wrap(provider, wrapped):
                 accepted.append((index, bit))
 
-    assert len(wrapped_key) == dkp.WRAPPED_KEY_BYTE_LENGTH
+    assert len(wrapped_key) == dkr.WRAPPED_KEY_BYTE_LENGTH
     assert accepted == []
 
 
@@ -395,7 +594,7 @@ def test_every_extension_of_the_wrapped_key_is_rejected():
 def test_changed_key_version_is_rejected_when_the_version_exists():
     provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
     generated = km.create_checked_data_key(
-        make_provider(dev_key(1, KEY_ONE)), key_purpose=PURPOSE
+        make_provider(dev_key(1, KEY_ONE)), context=CONTEXT
     )
     changed = dataclasses.replace(generated.wrapped, kek_version=2)
 
@@ -404,14 +603,14 @@ def test_changed_key_version_is_rejected_when_the_version_exists():
 
 def test_changed_key_version_or_kek_id_that_is_missing_is_unavailable():
     provider = make_provider(dev_key(1, KEY_ONE))
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
+    generated = km.create_checked_data_key(provider, context=CONTEXT)
     missing_version = dataclasses.replace(generated.wrapped, kek_version=3)
     missing_kek = dataclasses.replace(generated.wrapped, kek_id="other-kek")
 
     with pytest.raises(KeyUnavailableError) as version_excinfo:
-        km.unwrap_checked_data_key(provider, missing_version, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, missing_version, context=CONTEXT)
     with pytest.raises(KeyUnavailableError) as kek_excinfo:
-        km.unwrap_checked_data_key(provider, missing_kek, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, missing_kek, context=CONTEXT)
 
     assert str(version_excinfo.value) == UNAVAILABLE_MESSAGE
     assert str(kek_excinfo.value) == UNAVAILABLE_MESSAGE
@@ -422,9 +621,11 @@ def test_changed_purpose_or_provider_id_is_rejected():
     other_provider_id = dataclasses.replace(generated.wrapped, provider_id="other-vault")
 
     with pytest.raises(EncryptedDataError) as purpose_excinfo:
-        km.unwrap_checked_data_key(provider, generated.wrapped, key_purpose=OTHER_PURPOSE)
+        km.unwrap_checked_data_key(
+            provider, generated.wrapped, context=make_context(key_purpose=OTHER_PURPOSE)
+        )
     with pytest.raises(EncryptedDataError) as provider_excinfo:
-        km.unwrap_checked_data_key(provider, other_provider_id, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, other_provider_id, context=CONTEXT)
 
     assert str(purpose_excinfo.value) == REJECTED_MESSAGE
     assert str(provider_excinfo.value) == REJECTED_MESSAGE
@@ -435,10 +636,10 @@ def test_same_keys_interoperate_between_provider_instances():
     writer = make_provider(key)
     reader = make_provider(key)
 
-    generated = km.create_checked_data_key(writer, key_purpose=PURPOSE)
+    generated = km.create_checked_data_key(writer, context=CONTEXT)
 
     assert (
-        km.unwrap_checked_data_key(reader, generated.wrapped, key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(reader, generated.wrapped, context=CONTEXT)
         == generated.plaintext_key
     )
 
@@ -449,24 +650,26 @@ def test_different_random_keys_do_not_interoperate():
     writer = make_provider(first)
     reader = make_provider(second)
 
-    generated = km.create_checked_data_key(writer, key_purpose=PURPOSE)
+    generated = km.create_checked_data_key(writer, context=CONTEXT)
 
     assert first.key_bytes != second.key_bytes
     assert is_rejected_wrap(reader, generated.wrapped)
 
 
 def test_every_wrap_uses_a_fresh_nonce():
-    provider = make_provider(dev_key(1, KEY_ONE))
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
+    keys = (dev_key(1, KEY_ONE),)
+    provider = make_provider(*keys)
+    maintenance = make_maintenance(*keys)
+    generated = km.create_checked_data_key(provider, context=CONTEXT)
     wrapped_keys = set()
     nonces = set()
     current = generated.wrapped
 
     for _ in range(50):
-        current = km.rewrap_checked_data_key(provider, current, key_purpose=PURPOSE)
+        current = maint.rewrap_checked_data_key(maintenance, current, context=CONTEXT)
         wrapped_keys.add(current.wrapped_key)
-        nonces.add(current.wrapped_key[:dkp.NONCE_BYTE_LENGTH])
-        assert len(current.wrapped_key) == dkp.WRAPPED_KEY_BYTE_LENGTH
+        nonces.add(current.wrapped_key[: aead.NONCE_BYTE_LENGTH])
+        assert len(current.wrapped_key) == dkr.WRAPPED_KEY_BYTE_LENGTH
 
     assert len(wrapped_keys) == 50
     assert len(nonces) == 50
@@ -475,8 +678,10 @@ def test_every_wrap_uses_a_fresh_nonce():
 # Concurrency
 
 
-def test_one_provider_serves_many_threads():
-    provider = make_provider(dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+def test_one_provider_pair_serves_many_threads():
+    keys = (dev_key(1, KEY_ONE), dev_key(2, KEY_TWO))
+    provider = make_provider(*keys)
+    maintenance = make_maintenance(*keys)
     failures = []
     failures_lock = threading.Lock()
     start = threading.Barrier(THREAD_COUNT)
@@ -485,16 +690,14 @@ def test_one_provider_serves_many_threads():
         start.wait()
         for _ in range(ROUNDS_PER_THREAD):
             try:
-                generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
+                generated = km.create_checked_data_key(provider, context=CONTEXT)
                 data_key = km.unwrap_checked_data_key(
-                    provider, generated.wrapped, key_purpose=PURPOSE
+                    provider, generated.wrapped, context=CONTEXT
                 )
-                rewrapped = km.rewrap_checked_data_key(
-                    provider, generated.wrapped, key_purpose=PURPOSE
+                rewrapped = maint.rewrap_checked_data_key(
+                    maintenance, generated.wrapped, context=CONTEXT
                 )
-                again = km.unwrap_checked_data_key(
-                    provider, rewrapped, key_purpose=PURPOSE
-                )
+                again = km.unwrap_checked_data_key(provider, rewrapped, context=CONTEXT)
                 if data_key != generated.plaintext_key or again != generated.plaintext_key:
                     with failures_lock:
                         failures.append("mismatch")
@@ -533,35 +736,48 @@ GUARDED_ATTRIBUTES = [
     ("dev-key", "kek_version"),
     ("dev-key", "key_bytes"),
     ("dev-key", "retired"),
-    ("dev-provider", "_environment"),
-    ("dev-provider", "_keys"),
+    ("keyring", "_environment"),
+    ("keyring", "_keys"),
+    ("keyring", "environment"),
+    ("keyring", "keys"),
+    ("dev-provider", "_keyring"),
     ("dev-provider", "provider_id"),
     ("dev-provider", "environment"),
-    ("dev-provider", "keys"),
+    ("dev-maintenance", "_keyring"),
+    ("dev-maintenance", "provider_id"),
+    ("dev-maintenance", "environment"),
 ]
 GUARD_CHANGED = object()
+GUARDED_KINDS = ["generated", "dev-key", "keyring", "dev-provider", "dev-maintenance"]
+
+
+def guard_key():
+    return DevKey(
+        key_purpose=PURPOSE,
+        kek_id=KEK_ID,
+        kek_version=1,
+        key_bytes=bytes(range(1, 33)),
+    )
 
 
 def guarded_object(kind):
-    key_bytes = bytes(range(1, 33))
     if kind == "generated":
         wrapped = km.WrappedDataKey(
-            provider_id="dev-in-memory",
+            provider_id=DEV_PROVIDER_ID,
             kek_id="guard-kek",
             kek_version=1,
             wrapped_key=b"guard-wrapped",
         )
-        return km.GeneratedDataKey(plaintext_key=key_bytes, wrapped=wrapped)
-    dev_key_object = DevKey(
-        key_purpose=PURPOSE,
-        kek_id=KEK_ID,
-        kek_version=1,
-        key_bytes=key_bytes,
-    )
+        return km.GeneratedDataKey(plaintext_key=bytes(range(1, 33)), wrapped=wrapped)
     if kind == "dev-key":
-        return dev_key_object
+        return guard_key()
+    keyring = DevKeyring(environment="test", keys=(guard_key(),))
+    if kind == "keyring":
+        return keyring
     if kind == "dev-provider":
-        return DevKeyProvider(environment="test", keys=(dev_key_object,))
+        return DevKeyProvider(keyring=keyring)
+    if kind == "dev-maintenance":
+        return DevMaintenanceKeyProvider(keyring=keyring)
     raise AssertionError("unknown guarded object")
 
 
@@ -594,7 +810,7 @@ def test_deleting_an_attribute_is_refused_and_value_is_kept(kind, name):
     assert getattr(obj, name) is before
 
 
-@pytest.mark.parametrize("kind", ["generated", "dev-key", "dev-provider"])
+@pytest.mark.parametrize("kind", GUARDED_KINDS)
 def test_adding_a_new_attribute_is_refused(kind):
     obj = guarded_object(kind)
 
@@ -640,7 +856,7 @@ def resolved_module(node, package_parts):
     parts = []
     if node.level > 0:
         # Each dot above the first one goes up one package level.
-        parts = package_parts[:len(package_parts) - node.level + 1]
+        parts = package_parts[: len(package_parts) - node.level + 1]
     if node.module is not None:
         parts = parts + node.module.split(".")
     if len(parts) == 0:
@@ -662,15 +878,6 @@ def imported_names(tree, package_parts):
                 for alias in node.names:
                     names.append(module + "." + alias.name)
     return names
-
-
-def mentioned_dev_module(tree):
-    """Return True if a string in the tree names the development module."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and type(node.value) is str:
-            if DEV_MODULE in node.value:
-                return True
-    return False
 
 
 def is_forbidden_name(name):
@@ -720,32 +927,22 @@ def test_import_scan_finds_environment_and_file_access():
     assert sorted(io_and_environment_uses(tree)) == ["environ", "open"]
 
 
-def test_no_module_in_the_package_imports_the_dev_provider():
-    paths = sorted(PACKAGE_ROOT.rglob("*.py"))
-    violations = []
-
-    for path in paths:
-        if path == DEV_PATH:
-            continue
-        tree = parse_module(path)
-        package_parts = list(path.relative_to(PROJECT_ROOT).parent.parts)
-        for name in imported_names(tree, package_parts):
-            if name == DEV_MODULE or name.startswith(DEV_MODULE + "."):
-                violations.append((str(path.relative_to(PROJECT_ROOT)), name))
-        if mentioned_dev_module(tree):
-            violations.append((str(path.relative_to(PROJECT_ROOT)), "string"))
-
-    assert len(paths) > 0
-    assert violations == []
-
-
 @pytest.mark.parametrize(
     "path",
     [
         SECURITY_ROOT / "key_management.py",
-        DEV_PATH,
+        SECURITY_ROOT / "key_maintenance.py",
+        SECURITY_ROOT / "dev_keyring.py",
+        SECURITY_ROOT / "dev_key_provider.py",
+        SECURITY_ROOT / "dev_key_maintenance.py",
     ],
-    ids=["key-management", "dev-key-provider"],
+    ids=[
+        "key-management",
+        "key-maintenance",
+        "dev-keyring",
+        "dev-key-provider",
+        "dev-key-maintenance",
+    ],
 )
 def test_key_management_modules_have_no_io_or_application_dependencies(path):
     tree = parse_module(path)

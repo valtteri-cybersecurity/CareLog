@@ -44,8 +44,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from carelog.security import aad
 from carelog.security import aead
+from carelog.security import dev_key_maintenance
 from carelog.security import dev_key_provider
+from carelog.security import dev_keyring
 from carelog.security import errors
+from carelog.security import key_maintenance
 from carelog.security import key_management
 from carelog.security.errors import EncryptedDataError
 
@@ -1387,6 +1390,9 @@ import carelog.security.aead
 import carelog.security.errors
 import carelog.security.key_management
 import carelog.security.dev_key_provider
+import carelog.security.key_maintenance
+import carelog.security.dev_keyring
+import carelog.security.dev_key_maintenance
 
 import_events = list(events)
 
@@ -1437,32 +1443,39 @@ def test_use_leaves_no_new_module_state():
     before_aead = snapshot_module(aead)
     before_aad = snapshot_module(aad)
     before_key_management = snapshot_module(key_management)
+    before_key_maintenance = snapshot_module(key_maintenance)
+    before_dev_keyring = snapshot_module(dev_keyring)
     before_dev_key_provider = snapshot_module(dev_key_provider)
+    before_dev_key_maintenance = snapshot_module(dev_key_maintenance)
 
     payload = aead.encrypt_bytes(KEY_A, PLAINTEXT_A, build_aad())
     aead.decrypt_bytes(KEY_A, payload, build_aad())
     assert is_rejected(KEY_B, payload, build_aad())
 
-    state_key = dev_key_provider.DevKey(
+    state_key = dev_keyring.DevKey(
         key_purpose=key_management.KEY_PURPOSE_BUSINESS_FIELD,
         kek_id="state-kek",
         kek_version=1,
         key_bytes=KEY_A,
     )
-    provider = dev_key_provider.DevKeyProvider(environment="test", keys=(state_key,))
-    generated = key_management.create_checked_data_key(
-        provider, key_purpose=key_management.KEY_PURPOSE_BUSINESS_FIELD
-    )
-    key_management.unwrap_checked_data_key(
-        provider,
-        generated.wrapped,
+    keyring = dev_keyring.DevKeyring(environment="test", keys=(state_key,))
+    runtime = dev_key_provider.DevKeyProvider(keyring=keyring)
+    maintenance = dev_key_maintenance.DevMaintenanceKeyProvider(keyring=keyring)
+    context = key_management.KeyContext(
+        scope_id=bytes(range(1, 17)),
         key_purpose=key_management.KEY_PURPOSE_BUSINESS_FIELD,
     )
+    generated = key_management.create_checked_data_key(runtime, context=context)
+    key_management.unwrap_checked_data_key(runtime, generated.wrapped, context=context)
+    key_maintenance.rewrap_checked_data_key(maintenance, generated.wrapped, context=context)
 
     assert snapshot_module(aead) == before_aead
     assert snapshot_module(aad) == before_aad
     assert snapshot_module(key_management) == before_key_management
+    assert snapshot_module(key_maintenance) == before_key_maintenance
+    assert snapshot_module(dev_keyring) == before_dev_keyring
     assert snapshot_module(dev_key_provider) == before_dev_key_provider
+    assert snapshot_module(dev_key_maintenance) == before_dev_key_maintenance
 
 
 @pytest.mark.parametrize(
@@ -1472,9 +1485,21 @@ def test_use_leaves_no_new_module_state():
         (aad, ["AAD_MAGIC"]),
         (errors, []),
         (key_management, []),
+        (key_maintenance, []),
+        (dev_keyring, []),
         (dev_key_provider, []),
+        (dev_key_maintenance, []),
     ],
-    ids=["aead", "aad", "errors", "key-management", "dev-key-provider"],
+    ids=[
+        "aead",
+        "aad",
+        "errors",
+        "key-management",
+        "key-maintenance",
+        "dev-keyring",
+        "dev-key-provider",
+        "dev-key-maintenance",
+    ],
 )
 def test_module_holds_no_key_material_or_cache(module, expected_bytes_names):
     bytes_names = []

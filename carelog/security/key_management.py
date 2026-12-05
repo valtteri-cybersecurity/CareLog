@@ -4,11 +4,19 @@ CareLog uses envelope encryption. Every stored value is encrypted with its own
 data encryption key (DEK). A key encryption key (KEK) that is held by a key
 provider wraps, which means encrypts, that DEK. Only the wrapped DEK is stored.
 
-This module only describes what a key provider must do. It does not encrypt
-application data and it knows nothing about files, databases or cloud
-services. The application receives a provider from its configuration and calls
-it through the "checked" functions below, so that one provider can be replaced
-by another without changing how data is encrypted.
+This module only describes what a key provider must do for the running
+application: create a data key and unwrap one. Rewrapping is a separate
+maintenance capability in key_maintenance.py, which the application runtime
+must not import. Neither module encrypts application data or knows anything
+about files, databases or cloud services. The application receives a provider
+from its configuration and calls it through the "checked" functions below, so
+that one provider can be replaced by another without changing how data is
+encrypted.
+
+Every provider call takes a KeyContext, which states the scope and the purpose
+of the key. For business data the scope id is an immutable random crypto scope
+of one deployment and organization pair. Both values must come from trusted
+server state and never from a request or from the stored wrapped key.
 
 Error contract:
 
@@ -29,15 +37,24 @@ Rules for every provider adapter:
       not attach the backend error or its response to them.
     - Validate every backend response before building a result object. A bad
       response is a KeyUnavailableError, not a TypeError or ValueError.
+    - Bind every wrapped key to the scope id and the purpose of its context, so
+      that it cannot be used with another context.
 
 How a later AWS KMS adapter could map onto this boundary. These points are
 unverified assumptions that must be checked against the AWS documentation:
 
     create_data_key    GenerateDataKey with KeySpec AES_256
     unwrap_data_key    Decrypt, always with an explicit KeyId
-    rewrap_data_key    ReEncrypt, with explicit source and destination keys
-    EncryptionContext  provider id, kek_id, kek_version and key purpose. It
-                       may appear in AWS audit logs, so only identifiers.
+    rewrap_data_key    ReEncrypt, with explicit source and destination keys.
+                       It must not require the application to have Decrypt
+                       permission. This must be proven with IAM tests. The
+                       adapter verifies the source and destination key ids that
+                       are returned.
+    EncryptionContext  a fixed application name, the opaque scope id, the key
+                       purpose and the name of the wrapping profile. Scope and
+                       purpose come from the KeyContext and are the same on
+                       both sides of a rewrap. It may appear in AWS audit logs,
+                       so it holds no record ids and no personal data.
     kek_id             a short alias. The adapter's configuration maps it to
                        the full key ARN, which does not fit this grammar.
     kek_version        AWS can rotate key material without telling the caller.
@@ -56,6 +73,9 @@ from typing import Protocol
 
 from carelog.security.aad import PURPOSE_AUTHENTICATOR_SEED
 from carelog.security.aad import PURPOSE_BUSINESS_FIELD
+from carelog.security.aad import SCOPE_ID_BYTE_LENGTH
+from carelog.security.aad import SCOPE_ID_TYPE_ERROR
+from carelog.security.aad import SCOPE_ID_VALUE_ERROR
 from carelog.security.aead import KEY_BYTE_LENGTH
 from carelog.security.errors import EncryptedDataError
 from carelog.security.errors import KeyUnavailableError
@@ -103,6 +123,8 @@ DATA_KEY_VALUE_ERROR = "invalid plaintext_key length"
 WRAPPED_TYPE_ERROR = "wrapped must be WrappedDataKey"
 KEY_PURPOSE_TYPE_ERROR = "key_purpose must be str"
 KEY_PURPOSE_VALUE_ERROR = "unsupported key_purpose"
+KEY_CONTEXT_TYPE_ERROR = "context must be KeyContext"
+KEY_CONTEXT_VALUE_ERROR = "incomplete key context"
 PURPOSE_ID_TYPE_ERROR = "purpose_id must be int"
 PURPOSE_ID_VALUE_ERROR = "unsupported purpose_id"
 APPROVED_PROVIDERS_TYPE_ERROR = "approved_providers must be a mapping"
@@ -113,6 +135,30 @@ REJECTED_KEY_DATA_ERROR = "wrapped key data was rejected"
 PROVIDER_RESPONSE_ERROR = "key provider returned an unusable response"
 PROVIDER_UNUSABLE_ERROR = "key provider is not usable"
 PROVIDER_NOT_APPROVED_ERROR = "key provider is not approved for production"
+
+
+@dataclass(frozen=True, kw_only=True)
+class KeyContext:
+    """The scope and the purpose that a data key belongs to.
+
+    The scope id is exactly 16 bytes and not all zero. The object cannot be
+    changed after it is created.
+    """
+
+    scope_id: bytes
+    key_purpose: str
+
+    def __post_init__(self) -> None:
+        self.check_values()
+
+    def check_values(self) -> None:
+        """Raise TypeError or ValueError unless every value is acceptable.
+
+        Unpickling creates an object without calling __post_init__, so
+        check_key_context calls this again.
+        """
+        _check_scope_id(self.scope_id)
+        check_key_purpose(self.key_purpose)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -191,8 +237,8 @@ class GeneratedDataKey:
         raise TypeError(SECRET_COPY_ERROR)
 
 
-class KeyProvider(Protocol):
-    """What every key provider must offer.
+class RuntimeKeyProvider(Protocol):
+    """What a key provider of the running application must offer.
 
     A class does not need to inherit from this one. It only needs to have the
     same property and methods.
@@ -202,22 +248,13 @@ class KeyProvider(Protocol):
     def provider_id(self) -> str:
         """Return the name that is stored with every key of this provider."""
 
-    def create_data_key(self, *, key_purpose: str) -> GeneratedDataKey:
+    def create_data_key(self, *, context: KeyContext) -> GeneratedDataKey:
         """Return a new random data key, wrapped with the active key."""
 
     def unwrap_data_key(
-        self, wrapped: WrappedDataKey, *, key_purpose: str
+        self, wrapped: WrappedDataKey, *, context: KeyContext
     ) -> bytes:
-        """Return the plaintext data key if the purpose is permitted."""
-
-    def rewrap_data_key(
-        self, wrapped: WrappedDataKey, *, key_purpose: str
-    ) -> WrappedDataKey:
-        """Wrap the same data key again with the current key version.
-
-        This is for maintenance only. The provider and kek_id stay the same
-        and the version never goes down.
-        """
+        """Return the plaintext data key if the context is permitted."""
 
 
 def wrapped_data_key_from_storage(
@@ -255,13 +292,13 @@ def wrapped_data_key_from_storage(
 
 
 def create_checked_data_key(
-    provider: KeyProvider, *, key_purpose: str
+    provider: RuntimeKeyProvider, *, context: KeyContext
 ) -> GeneratedDataKey:
     """Ask the provider for a new data key and check the answer."""
-    provider_id = _read_provider_id(provider)
-    check_key_purpose(key_purpose)
+    provider_id = read_provider_id(provider)
+    check_key_context(context)
 
-    generated = provider.create_data_key(key_purpose=key_purpose)
+    generated = provider.create_data_key(context=context)
 
     # Check the contents again and do not rely only on the constructor.
     if not _is_valid_generated_data_key(generated):
@@ -273,19 +310,16 @@ def create_checked_data_key(
 
 
 def unwrap_checked_data_key(
-    provider: KeyProvider, wrapped: WrappedDataKey, *, key_purpose: str
+    provider: RuntimeKeyProvider,
+    wrapped: WrappedDataKey,
+    *,
+    context: KeyContext,
 ) -> bytes:
     """Unwrap a stored data key and check the answer."""
-    provider_id = _read_provider_id(provider)
-    check_wrapped_data_key(wrapped)
-    check_key_purpose(key_purpose)
-    if not _is_valid_wrapped_data_key(wrapped):
-        raise EncryptedDataError(REJECTED_KEY_DATA_ERROR)
-    # Stored data must never decide which provider is used.
-    if wrapped.provider_id != provider_id:
-        raise EncryptedDataError(REJECTED_KEY_DATA_ERROR)
+    provider_id = read_provider_id(provider)
+    check_stored_key_request(provider_id, wrapped, context)
 
-    plaintext_key = provider.unwrap_data_key(wrapped, key_purpose=key_purpose)
+    plaintext_key = provider.unwrap_data_key(wrapped, context=context)
 
     # An unusable key must never reach the encryption code.
     if not _is_usable_data_key(plaintext_key):
@@ -294,62 +328,19 @@ def unwrap_checked_data_key(
     return plaintext_key
 
 
-def rewrap_checked_data_key(
-    provider: KeyProvider, wrapped: WrappedDataKey, *, key_purpose: str
-) -> WrappedDataKey:
-    """Rewrap a stored data key and prove that the data key did not change.
-
-    Both the old and the new wrapped key are unwrapped, so the caller needs
-    permission to unwrap as well as to rewrap.
-    """
-    # This also applies every input check before anything is rewrapped.
-    old_data_key = unwrap_checked_data_key(
-        provider, wrapped, key_purpose=key_purpose
-    )
-
-    rewrapped = provider.rewrap_data_key(wrapped, key_purpose=key_purpose)
-
-    if not _is_valid_wrapped_data_key(rewrapped):
-        raise KeyUnavailableError(PROVIDER_RESPONSE_ERROR)
-    if rewrapped.provider_id != wrapped.provider_id:
-        raise KeyUnavailableError(PROVIDER_RESPONSE_ERROR)
-    if rewrapped.kek_id != wrapped.kek_id:
-        raise KeyUnavailableError(PROVIDER_RESPONSE_ERROR)
-    # Moving back to an older key version is never accepted.
-    if rewrapped.kek_version < wrapped.kek_version:
-        raise KeyUnavailableError(PROVIDER_RESPONSE_ERROR)
-
-    new_data_key = None
-    try:
-        new_data_key = unwrap_checked_data_key(
-            provider, rewrapped, key_purpose=key_purpose
-        )
-    except EncryptedDataError:
-        # The stored data was fine. The new answer of the provider is not.
-        pass
-    if new_data_key is None:
-        raise KeyUnavailableError(PROVIDER_RESPONSE_ERROR)
-
-    # Saving a wrapped key that holds another data key would make the encrypted
-    # data unreadable. compare_digest does not leak where the keys differ.
-    if not hmac.compare_digest(old_data_key, new_data_key):
-        raise KeyUnavailableError(PROVIDER_RESPONSE_ERROR)
-
-    return rewrapped
-
-
 def require_production_provider(
-    provider: KeyProvider, *, approved_providers: Mapping[str, type]
+    provider: object, *, approved_providers: Mapping[str, type]
 ) -> None:
     """Raise KeyUnavailableError unless the provider may be used in production.
 
-    approved_providers maps each approved provider id to the exact adapter
-    class. It must come from trusted server code and configuration. No provider
+    This works for runtime and maintenance adapters. approved_providers maps
+    each approved provider id to the exact adapter class that this program may
+    use. It must come from trusted server code and configuration. No provider
     is approved yet, so an empty mapping rejects every provider. Production
     startup code must call this before it handles any data.
     """
     _check_approved_providers(approved_providers)
-    provider_id = _read_provider_id(provider)
+    provider_id = read_provider_id(provider)
 
     # This is checked first, so that a configuration mistake cannot approve a
     # development or test provider.
@@ -383,6 +374,25 @@ def check_key_purpose(key_purpose: str) -> None:
         raise ValueError(KEY_PURPOSE_VALUE_ERROR)
 
 
+def check_key_context(context: KeyContext) -> None:
+    """Raise an error unless the value is a complete and valid KeyContext.
+
+    A value that is not exactly a KeyContext raises TypeError. An object that
+    was built without __init__ raises TypeError or ValueError.
+    """
+    if type(context) is not KeyContext:
+        raise TypeError(KEY_CONTEXT_TYPE_ERROR)
+
+    is_complete = True
+    try:
+        context.check_values()
+    except AttributeError:
+        # A value was never set at all.
+        is_complete = False
+    if not is_complete:
+        raise ValueError(KEY_CONTEXT_VALUE_ERROR)
+
+
 def check_provider_id(provider_id: str) -> None:
     """Raise an error unless the value is a well-formed provider id."""
     _check_alias(provider_id, PROVIDER_ID_TYPE_ERROR, PROVIDER_ID_VALUE_ERROR)
@@ -407,6 +417,62 @@ def check_wrapped_data_key(wrapped: WrappedDataKey) -> None:
     """Raise TypeError unless the value is exactly a WrappedDataKey."""
     if type(wrapped) is not WrappedDataKey:
         raise TypeError(WRAPPED_TYPE_ERROR)
+
+
+def check_stored_key_request(
+    provider_id: str, wrapped: WrappedDataKey, context: KeyContext
+) -> None:
+    """Check the input of a call that sends a stored key to a provider.
+
+    provider_id is the id of the provider that is going to be called.
+    """
+    check_wrapped_data_key(wrapped)
+    check_key_context(context)
+    if not is_valid_wrapped_data_key(wrapped):
+        raise EncryptedDataError(REJECTED_KEY_DATA_ERROR)
+    # Stored data must never decide which provider is used.
+    if wrapped.provider_id != provider_id:
+        raise EncryptedDataError(REJECTED_KEY_DATA_ERROR)
+
+
+def is_valid_wrapped_data_key(wrapped: object) -> bool:
+    """Tell whether the value is a WrappedDataKey with acceptable values."""
+    if type(wrapped) is not WrappedDataKey:
+        return False
+    try:
+        wrapped.check_values()
+    except (AttributeError, TypeError, ValueError):
+        # AttributeError means that a value was never set at all.
+        return False
+    return True
+
+
+def read_provider_id(provider: object) -> str:
+    """Return the id of the provider or fail if the id is not usable."""
+    is_valid = True
+    try:
+        # Read the id once, so that the checked value is also the value used.
+        provider_id = provider.provider_id
+        check_provider_id(provider_id)
+    except (AttributeError, TypeError, ValueError):
+        is_valid = False
+    # A bad or missing id is a provider problem and says nothing about stored
+    # data.
+    if not is_valid:
+        raise KeyUnavailableError(PROVIDER_UNUSABLE_ERROR)
+
+    return provider_id
+
+
+def _check_scope_id(scope_id: bytes) -> None:
+    """Raise an error unless the scope id is usable."""
+    if type(scope_id) is not bytes:
+        raise TypeError(SCOPE_ID_TYPE_ERROR)
+    if len(scope_id) != SCOPE_ID_BYTE_LENGTH:
+        raise ValueError(SCOPE_ID_VALUE_ERROR)
+    # A scope of only zero bytes usually means that it was never set.
+    if scope_id == bytes(SCOPE_ID_BYTE_LENGTH):
+        raise ValueError(SCOPE_ID_VALUE_ERROR)
 
 
 def _check_alias(value: str, type_error: str, value_error: str) -> None:
@@ -466,36 +532,7 @@ def _is_valid_generated_data_key(generated: object) -> bool:
         return False
     if not _is_usable_data_key(plaintext_key):
         return False
-    return _is_valid_wrapped_data_key(wrapped)
-
-
-def _is_valid_wrapped_data_key(wrapped: object) -> bool:
-    """Tell whether the value is a WrappedDataKey with acceptable values."""
-    if type(wrapped) is not WrappedDataKey:
-        return False
-    try:
-        wrapped.check_values()
-    except (AttributeError, TypeError, ValueError):
-        # AttributeError means that a value was never set at all.
-        return False
-    return True
-
-
-def _read_provider_id(provider: KeyProvider) -> str:
-    """Return the id of the provider or fail if the id is not usable."""
-    is_valid = True
-    try:
-        # Read the id once, so that the checked value is also the value used.
-        provider_id = provider.provider_id
-        check_provider_id(provider_id)
-    except (AttributeError, TypeError, ValueError):
-        is_valid = False
-    # A bad or missing id is a provider problem and says nothing about stored
-    # data.
-    if not is_valid:
-        raise KeyUnavailableError(PROVIDER_UNUSABLE_ERROR)
-
-    return provider_id
+    return is_valid_wrapped_data_key(wrapped)
 
 
 def _check_approved_providers(approved_providers: Mapping[str, type]) -> None:

@@ -1,9 +1,10 @@
 """Tests for the key management boundary (SEC-07), carelog.security.key_management.
 
-The provider conformance tests run the same checks against DevKeyProvider and
-against FakeProvider, a small independent provider defined in this file. All
-keys, identifiers and canary values are synthetic. The tests do not use the
-database, the network or the file system.
+These tests use synthetic test doubles that only record calls and return scripted
+answers. The development provider is tested in test_dev_key_provider.py, the
+maintenance boundary in test_key_maintenance.py and the provider conformance
+checks in test_key_conformance.py. All keys, identifiers and canary values are
+synthetic. The tests do not use the database, the network or the file system.
 """
 
 import base64
@@ -11,18 +12,17 @@ import copy
 import dataclasses
 import logging
 import pickle
-import secrets
 import traceback
 from unittest import mock
 
 import pytest
 from fastapi.encoders import jsonable_encoder
 
-from carelog.security import aad
-from carelog.security import aead
 from carelog.security import key_management as km
-from carelog.security.dev_key_provider import DevKey
+from carelog.security.dev_key_maintenance import DevMaintenanceKeyProvider
 from carelog.security.dev_key_provider import DevKeyProvider
+from carelog.security.dev_keyring import DevKey
+from carelog.security.dev_keyring import DevKeyring
 from carelog.security.errors import EncryptedDataError
 from carelog.security.errors import KeyUnavailableError
 
@@ -31,13 +31,9 @@ OTHER_PURPOSE = km.KEY_PURPOSE_AUTHENTICATOR_SEED
 KEK_ID = "conf-kek"
 KEK_VERSION = 1
 FAKE_PROVIDER_ID = "fake-vault"
-FAKE_HANDLE_BYTE_LENGTH = 16
-FAKE_MISSING_KEY_MESSAGE = "fake key is not available"
-
 DEV_KEY_BYTES = bytes(range(1, 33))
-OTHER_DATA_KEY = bytes(range(64, 96))
 SCOPE_ID = bytes(range(1, 17))
-DEK_ID = bytes(range(17, 33))
+OTHER_SCOPE_ID = bytes(range(17, 33))
 PLAINTEXT = b"synthetic field value"
 
 REJECTED_MESSAGE = "wrapped key data was rejected"
@@ -75,21 +71,15 @@ class SubclassGeneratedDataKey(km.GeneratedDataKey):
     __slots__ = ()
 
 
+class SubclassKeyContext(km.KeyContext):
+    pass
 
 
 # Helpers
 
 
-def field_aad():
-    return aad.build_field_aad(
-        scope_id=SCOPE_ID,
-        purpose_id=aad.PURPOSE_BUSINESS_FIELD,
-        resource_id=aad.RESOURCE_CLIENT,
-        field_id=1,
-        record_id=5,
-        revision=1,
-        dek_id=DEK_ID,
-    )
+def make_context(*, scope_id=SCOPE_ID, key_purpose=PURPOSE):
+    return km.KeyContext(scope_id=scope_id, key_purpose=key_purpose)
 
 
 def make_wrapped(
@@ -122,22 +112,20 @@ def bypass_wrapped(
     return wrapped
 
 
+def bypass_context(values):
+    """Build a KeyContext from only the given attribute values, without checks."""
+    context = object.__new__(km.KeyContext)
+    for name in values:
+        object.__setattr__(context, name, values[name])
+    return context
+
+
 def bypass_generated(plaintext_key, wrapped):
     """Build a GeneratedDataKey without running its checks."""
     generated = object.__new__(km.GeneratedDataKey)
     object.__setattr__(generated, "_plaintext_key", plaintext_key)
     object.__setattr__(generated, "_wrapped", wrapped)
     return generated
-
-
-def make_dev_provider():
-    key = DevKey(
-        key_purpose=PURPOSE,
-        kek_id=KEK_ID,
-        kek_version=KEK_VERSION,
-        key_bytes=DEV_KEY_BYTES,
-    )
-    return DevKeyProvider(environment="test", keys=(key,))
 
 
 def values_of(cases):
@@ -183,297 +171,192 @@ def render_error(error):
     return "\n".join(parts)
 
 
-# Fake provider: an independent implementation of the KeyProvider contract.
+def scripted_answer(result):
+    if isinstance(result, BaseException):
+        raise result
+    return result
 
 
-class FakeProvider:
-    """An independent key provider that keeps its data keys in a private table.
+class ScriptedRuntime:
+    """A runtime key provider whose answer is chosen by the test.
 
-    It does not use AES-GCM. It only follows the KeyProvider contract, so the
-    conformance tests show that the checked functions do not depend on the
-    development provider.
+    An answer that is an exception is raised. Every call is recorded, so a test
+    can show which provider methods were used. It has no rewrap method.
     """
 
-    def __init__(self, *, kek_version=KEK_VERSION):
-        self._kek_version = kek_version
-        self._table = {}
-
-    @property
-    def provider_id(self):
-        return FAKE_PROVIDER_ID
-
-    def create_data_key(self, *, key_purpose):
-        plaintext_key = secrets.token_bytes(aead.KEY_BYTE_LENGTH)
-        wrapped = self.wrap_key(plaintext_key, key_purpose)
-        return km.GeneratedDataKey(plaintext_key=plaintext_key, wrapped=wrapped)
-
-    def unwrap_data_key(self, wrapped, *, key_purpose):
-        if wrapped.provider_id != FAKE_PROVIDER_ID:
-            raise EncryptedDataError(REJECTED_MESSAGE)
-        if wrapped.kek_id != KEK_ID:
-            raise KeyUnavailableError(FAKE_MISSING_KEY_MESSAGE)
-        if wrapped.kek_version != self._kek_version:
-            raise KeyUnavailableError(FAKE_MISSING_KEY_MESSAGE)
-        entry = self._table.get(wrapped.wrapped_key)
-        if entry is None:
-            raise KeyUnavailableError(FAKE_MISSING_KEY_MESSAGE)
-        stored_purpose, plaintext_key = entry
-        if stored_purpose != key_purpose:
-            raise EncryptedDataError(REJECTED_MESSAGE)
-        return plaintext_key
-
-    def rewrap_data_key(self, wrapped, *, key_purpose):
-        plaintext_key = self.unwrap_data_key(wrapped, key_purpose=key_purpose)
-        return self.wrap_key(plaintext_key, key_purpose)
-
-    def wrap_key(self, plaintext_key, key_purpose):
-        handle = secrets.token_bytes(FAKE_HANDLE_BYTE_LENGTH)
-        self._table[handle] = (key_purpose, plaintext_key)
-        return km.WrappedDataKey(
-            provider_id=FAKE_PROVIDER_ID,
-            kek_id=KEK_ID,
-            kek_version=self._kek_version,
-            wrapped_key=handle,
-        )
-
-
-class ScriptedProvider(FakeProvider):
-    """A FakeProvider whose answer for one method is chosen by the test.
-
-    An answer that is an exception is raised. Methods that are not scripted
-    behave like FakeProvider.
-    """
-
-    def __init__(
-        self,
-        *,
-        method=None,
-        result=None,
-        provider_id=FAKE_PROVIDER_ID,
-        kek_version=KEK_VERSION,
-    ):
-        super().__init__(kek_version=kek_version)
-        self._method = method
+    def __init__(self, *, result=None, provider_id=FAKE_PROVIDER_ID):
         self._result = result
         self._provider_id = provider_id
+        self.calls = []
 
     @property
     def provider_id(self):
         return self._provider_id
 
-    def scripted_answer(self):
-        if isinstance(self._result, BaseException):
-            raise self._result
-        return self._result
+    def create_data_key(self, *, context):
+        self.calls.append("create")
+        return scripted_answer(self._result)
 
-    def create_data_key(self, *, key_purpose):
-        if self._method == "create":
-            return self.scripted_answer()
-        return super().create_data_key(key_purpose=key_purpose)
-
-    def unwrap_data_key(self, wrapped, *, key_purpose):
-        if self._method == "unwrap":
-            return self.scripted_answer()
-        return super().unwrap_data_key(wrapped, key_purpose=key_purpose)
-
-    def rewrap_data_key(self, wrapped, *, key_purpose):
-        if self._method == "rewrap":
-            return self.scripted_answer()
-        return super().rewrap_data_key(wrapped, key_purpose=key_purpose)
+    def unwrap_data_key(self, wrapped, *, context):
+        self.calls.append("unwrap")
+        return scripted_answer(self._result)
 
 
-class OtherDataKeyProvider(FakeProvider):
-    """Rewraps a different data key under the same purpose."""
-
-    def rewrap_data_key(self, wrapped, *, key_purpose):
-        self.unwrap_data_key(wrapped, key_purpose=key_purpose)
-        return self.wrap_key(OTHER_DATA_KEY, key_purpose)
+# KeyContext: the scope and purpose of every provider call
 
 
-class WrongPurposeRewrapProvider(FakeProvider):
-    """Rewraps the key under another purpose, so the new key cannot be opened."""
-
-    def rewrap_data_key(self, wrapped, *, key_purpose):
-        self.unwrap_data_key(wrapped, key_purpose=key_purpose)
-        return self.wrap_key(OTHER_DATA_KEY, OTHER_PURPOSE)
+def test_key_context_is_keyword_only():
+    with pytest.raises(TypeError):
+        km.KeyContext(SCOPE_ID, PURPOSE)
 
 
-class SubclassFakeProvider(FakeProvider):
-    pass
+def test_key_context_cannot_be_changed():
+    context = make_context()
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        context.scope_id = OTHER_SCOPE_ID
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        context.key_purpose = OTHER_PURPOSE
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        context.extra_field = 1
+
+    assert context.scope_id == SCOPE_ID
+    assert context.key_purpose == PURPOSE
 
 
-# Provider conformance: the same checks for every provider
+@pytest.mark.parametrize("key_purpose", sorted(km.APPROVED_KEY_PURPOSES))
+def test_approved_key_purposes_are_accepted(key_purpose):
+    context = make_context(key_purpose=key_purpose)
+
+    km.check_key_context(context)
+
+    assert context.key_purpose == key_purpose
 
 
-PROVIDER_FACTORIES = [make_dev_provider, FakeProvider]
-PROVIDER_FACTORY_IDS = ["dev", "fake"]
-
-
-@pytest.fixture(params=PROVIDER_FACTORIES, ids=PROVIDER_FACTORY_IDS)
-def provider(request):
-    return request.param()
-
-
-def test_create_wraps_data_key_with_the_provider_identity(provider):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-
-    assert type(generated) is km.GeneratedDataKey
-    assert len(generated.plaintext_key) == aead.KEY_BYTE_LENGTH
-    assert generated.wrapped.provider_id == provider.provider_id
-    assert generated.wrapped.kek_id == KEK_ID
-    assert generated.wrapped.kek_version == KEK_VERSION
-
-
-def test_unwrap_returns_the_same_data_key(provider):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-
-    data_key = km.unwrap_checked_data_key(
-        provider, generated.wrapped, key_purpose=PURPOSE
-    )
-
-    assert data_key == generated.plaintext_key
-
-
-def test_rewrap_keeps_data_key_and_changes_wrapped_bytes(provider):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-
-    rewrapped = km.rewrap_checked_data_key(
-        provider, generated.wrapped, key_purpose=PURPOSE
-    )
-
-    assert rewrapped.provider_id == generated.wrapped.provider_id
-    assert rewrapped.kek_id == generated.wrapped.kek_id
-    assert rewrapped.kek_version >= generated.wrapped.kek_version
-    assert rewrapped.wrapped_key != generated.wrapped.wrapped_key
-    assert (
-        km.unwrap_checked_data_key(provider, rewrapped, key_purpose=PURPOSE)
-        == generated.plaintext_key
-    )
-
-
-def test_field_encryption_round_trips_before_and_after_rewrap(provider):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-    payload = aead.encrypt_bytes(generated.plaintext_key, PLAINTEXT, field_aad())
-
-    data_key = km.unwrap_checked_data_key(
-        provider, generated.wrapped, key_purpose=PURPOSE
-    )
-    rewrapped = km.rewrap_checked_data_key(
-        provider, generated.wrapped, key_purpose=PURPOSE
-    )
-    rewrapped_key = km.unwrap_checked_data_key(
-        provider, rewrapped, key_purpose=PURPOSE
-    )
-
-    assert aead.decrypt_bytes(data_key, payload, field_aad()) == PLAINTEXT
-    assert aead.decrypt_bytes(rewrapped_key, payload, field_aad()) == PLAINTEXT
-
-
-def test_wrong_field_context_is_rejected_with_fixed_error(provider):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-    payload = aead.encrypt_bytes(generated.plaintext_key, PLAINTEXT, field_aad())
-    data_key = km.unwrap_checked_data_key(
-        provider, generated.wrapped, key_purpose=PURPOSE
-    )
-    other_context = aad.build_field_aad(
-        scope_id=SCOPE_ID,
-        purpose_id=aad.PURPOSE_BUSINESS_FIELD,
-        resource_id=aad.RESOURCE_CLIENT,
-        field_id=1,
-        record_id=6,
-        revision=1,
-        dek_id=DEK_ID,
-    )
-
-    with pytest.raises(EncryptedDataError) as excinfo:
-        aead.decrypt_bytes(data_key, payload, other_context)
-
-    assert str(excinfo.value) == "encrypted data was rejected"
-
-
-def test_stored_other_provider_id_is_rejected(provider):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-    stored = km.wrapped_data_key_from_storage(
-        provider_id="other-vault",
-        kek_id=KEK_ID,
-        kek_version=KEK_VERSION,
-        wrapped_key=generated.wrapped.wrapped_key,
-    )
-
-    with pytest.raises(EncryptedDataError) as unwrap_excinfo:
-        km.unwrap_checked_data_key(provider, stored, key_purpose=PURPOSE)
-    with pytest.raises(EncryptedDataError) as rewrap_excinfo:
-        km.rewrap_checked_data_key(provider, stored, key_purpose=PURPOSE)
-
-    assert str(unwrap_excinfo.value) == REJECTED_MESSAGE
-    assert str(rewrap_excinfo.value) == REJECTED_MESSAGE
-
-
-def test_stored_wrong_purpose_is_rejected(provider):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-
-    with pytest.raises(EncryptedDataError) as excinfo:
-        km.unwrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=OTHER_PURPOSE
-        )
-
-    assert str(excinfo.value) == REJECTED_MESSAGE
-
-
-UNKNOWN_KEY_CHANGES = [
-    ("kek_id", "unknown-kek"),
-    ("kek_version", 9),
+SCOPE_TYPE_CASES = [
+    ("bytearray", bytearray(SCOPE_ID)),
+    ("text", "x" * 16),
+    ("none", None),
+    ("memoryview", memoryview(SCOPE_ID)),
+    ("bytes-subclass", ByteSubclass(SCOPE_ID)),
+    ("bool", True),
 ]
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
-    UNKNOWN_KEY_CHANGES,
-    ids=["unknown-kek-id", "unknown-version"],
+    "scope_id",
+    values_of(SCOPE_TYPE_CASES),
+    ids=ids_of(SCOPE_TYPE_CASES),
 )
-def test_unknown_kek_id_or_version_is_key_unavailable(provider, field, value):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-    values = {
-        "provider_id": provider.provider_id,
-        "kek_id": KEK_ID,
-        "kek_version": KEK_VERSION,
-        "wrapped_key": generated.wrapped.wrapped_key,
-    }
-    values[field] = value
-    stored = km.wrapped_data_key_from_storage(**values)
+def test_scope_id_must_be_exact_bytes(scope_id):
+    with pytest.raises(TypeError) as excinfo:
+        make_context(scope_id=scope_id)
 
-    with pytest.raises(KeyUnavailableError) as excinfo:
-        km.unwrap_checked_data_key(provider, stored, key_purpose=PURPOSE)
+    assert str(excinfo.value) == "scope_id must be bytes"
 
-    expected_message = "key is not available"
-    if provider.provider_id == FAKE_PROVIDER_ID:
-        expected_message = FAKE_MISSING_KEY_MESSAGE
-    assert str(excinfo.value) == expected_message
+
+@pytest.mark.parametrize("length", [0, 15, 17, 32])
+def test_scope_id_must_be_exactly_16_bytes(length):
+    with pytest.raises(ValueError) as excinfo:
+        make_context(scope_id=SCOPE_ID[:1] * length)
+
+    assert str(excinfo.value) == "invalid scope_id"
+
+
+def test_all_zero_scope_id_is_refused():
+    with pytest.raises(ValueError) as excinfo:
+        make_context(scope_id=bytes(16))
+
+    assert str(excinfo.value) == "invalid scope_id"
 
 
 @pytest.mark.parametrize(
     "key_purpose",
-    ["", "business", "Business-Field", None, 1],
-    ids=["empty", "unknown-text", "wrong-case", "none", "number"],
+    ["", "business", "Business-Field", "authenticator-seed "],
+    ids=["empty", "unknown-text", "wrong-case", "trailing-space"],
 )
-def test_invalid_key_purpose_is_rejected_before_any_provider_work(
-    provider, key_purpose
-):
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-    expected = ValueError
-    if type(key_purpose) is not str:
-        expected = TypeError
+def test_unapproved_key_purpose_text_is_refused(key_purpose):
+    with pytest.raises(ValueError) as excinfo:
+        make_context(key_purpose=key_purpose)
 
-    with pytest.raises(expected):
-        km.create_checked_data_key(provider, key_purpose=key_purpose)
-    with pytest.raises(expected):
-        km.unwrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=key_purpose
-        )
-    with pytest.raises(expected):
-        km.rewrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=key_purpose
-        )
+    assert str(excinfo.value) == "unsupported key_purpose"
+
+
+@pytest.mark.parametrize(
+    "key_purpose",
+    [None, 1, True, TextSubclass(PURPOSE)],
+    ids=["none", "number", "bool", "text-subclass"],
+)
+def test_key_purpose_of_wrong_type_is_refused(key_purpose):
+    with pytest.raises(TypeError) as excinfo:
+        make_context(key_purpose=key_purpose)
+
+    assert str(excinfo.value) == "key_purpose must be str"
+
+
+def test_key_context_subclass_is_refused():
+    subclass_context = SubclassKeyContext(scope_id=SCOPE_ID, key_purpose=PURPOSE)
+
+    with pytest.raises(TypeError) as excinfo:
+        km.check_key_context(subclass_context)
+
+    assert str(excinfo.value) == "context must be KeyContext"
+
+
+def test_key_context_argument_must_be_a_key_context():
+    with pytest.raises(TypeError):
+        km.check_key_context(None)
+    with pytest.raises(TypeError):
+        km.check_key_context({"scope_id": SCOPE_ID, "key_purpose": PURPOSE})
+
+
+BYPASS_CONTEXT_CASES = [
+    ("empty", {}, ValueError),
+    ("scope-only", {"scope_id": SCOPE_ID}, ValueError),
+    ("purpose-only", {"key_purpose": PURPOSE}, ValueError),
+    (
+        "bytearray-scope",
+        {"scope_id": bytearray(SCOPE_ID), "key_purpose": PURPOSE},
+        TypeError,
+    ),
+    ("zero-scope", {"scope_id": bytes(16), "key_purpose": PURPOSE}, ValueError),
+    ("short-scope", {"scope_id": SCOPE_ID[:15], "key_purpose": PURPOSE}, ValueError),
+    (
+        "unknown-purpose",
+        {"scope_id": SCOPE_ID, "key_purpose": "business"},
+        ValueError,
+    ),
+    ("number-purpose", {"scope_id": SCOPE_ID, "key_purpose": 1}, TypeError),
+]
+
+
+@pytest.mark.parametrize(
+    ("values", "error_type"),
+    tails_of(BYPASS_CONTEXT_CASES),
+    ids=ids_of(BYPASS_CONTEXT_CASES),
+)
+def test_half_built_or_bypass_built_context_is_refused(values, error_type):
+    context = bypass_context(values)
+
+    with pytest.raises(error_type):
+        km.check_key_context(context)
+
+
+@pytest.mark.parametrize(
+    ("values", "error_type"),
+    tails_of(BYPASS_CONTEXT_CASES),
+    ids=ids_of(BYPASS_CONTEXT_CASES),
+)
+def test_invalid_context_is_refused_before_the_provider_is_called(values, error_type):
+    context = bypass_context(values)
+    runtime = ScriptedRuntime(result=DEV_KEY_BYTES)
+
+    with pytest.raises(error_type):
+        km.create_checked_data_key(runtime, context=context)
+    with pytest.raises(error_type):
+        km.unwrap_checked_data_key(runtime, make_wrapped(), context=context)
+
+    assert runtime.calls == []
 
 
 # Value object grammar and limits
@@ -695,7 +578,7 @@ def test_valid_stored_values_build_the_wrapped_key():
     assert stored.wrapped_key == b"wrapped-test-bytes"
 
 
-# Faulty provider answers
+# Runtime calls: create and unwrap with faulty provider answers
 
 
 CREATE_FAULTS = [
@@ -735,21 +618,33 @@ CREATE_FAULTS = [
     ids=ids_of(CREATE_FAULTS),
 )
 def test_create_answer_that_fails_the_checks_is_unavailable(result):
-    provider = ScriptedProvider(method="create", result=result)
+    provider = ScriptedRuntime(result=result)
 
     with pytest.raises(KeyUnavailableError) as excinfo:
-        km.create_checked_data_key(provider, key_purpose=PURPOSE)
+        km.create_checked_data_key(provider, context=make_context())
 
     assert str(excinfo.value) == RESPONSE_MESSAGE
 
 
 def test_empty_generated_key_object_from_provider_is_unavailable():
-    provider = ScriptedProvider(
-        method="create", result=object.__new__(km.GeneratedDataKey)
+    provider = ScriptedRuntime(result=object.__new__(km.GeneratedDataKey))
+
+    with pytest.raises(KeyUnavailableError) as excinfo:
+        km.create_checked_data_key(provider, context=make_context())
+
+    assert str(excinfo.value) == RESPONSE_MESSAGE
+
+
+def test_generated_key_with_other_provider_id_is_unavailable_even_if_valid():
+    other_provider = ScriptedRuntime(
+        result=km.GeneratedDataKey(
+            plaintext_key=DEV_KEY_BYTES,
+            wrapped=make_wrapped(provider_id="other-vault"),
+        ),
     )
 
     with pytest.raises(KeyUnavailableError) as excinfo:
-        km.create_checked_data_key(provider, key_purpose=PURPOSE)
+        km.create_checked_data_key(other_provider, context=make_context())
 
     assert str(excinfo.value) == RESPONSE_MESSAGE
 
@@ -772,80 +667,28 @@ UNWRAP_FAULTS = [
     ids=ids_of(UNWRAP_FAULTS),
 )
 def test_unwrap_answer_that_is_not_a_usable_key_is_unavailable(result):
-    provider = ScriptedProvider(method="unwrap", result=result)
+    provider = ScriptedRuntime(result=result)
 
     with pytest.raises(KeyUnavailableError) as excinfo:
-        km.unwrap_checked_data_key(provider, make_wrapped(), key_purpose=PURPOSE)
+        km.unwrap_checked_data_key(provider, make_wrapped(), context=make_context())
 
     assert str(excinfo.value) == RESPONSE_MESSAGE
 
 
-REWRAP_FAULTS = [
-    ("bytes-result", b"x" * 40),
-    ("none-result", None),
-    ("other-kek", make_wrapped(kek_id="other-kek", kek_version=2)),
-    ("lower-version", make_wrapped(kek_version=1)),
-    ("other-provider", make_wrapped(provider_id="other-vault", kek_version=2)),
-    ("bad-version", bypass_wrapped(kek_version=0)),
-]
+BAD_PROVIDER_IDS = ["", "Fake", "1fake", "fake_vault", "fake vault", "a" * 65, None, 5]
 
 
-@pytest.mark.parametrize(
-    "result",
-    values_of(REWRAP_FAULTS),
-    ids=ids_of(REWRAP_FAULTS),
-)
-def test_rewrap_answer_that_fails_the_checks_is_unavailable(result):
-    provider = ScriptedProvider(method="rewrap", result=result, kek_version=2)
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
+@pytest.mark.parametrize("provider_id", BAD_PROVIDER_IDS)
+def test_invalid_provider_id_is_a_provider_problem(provider_id):
+    provider = ScriptedRuntime(provider_id=provider_id)
 
-    with pytest.raises(KeyUnavailableError) as excinfo:
-        km.rewrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=PURPOSE
-        )
+    with pytest.raises(KeyUnavailableError) as create_excinfo:
+        km.create_checked_data_key(provider, context=make_context())
+    with pytest.raises(KeyUnavailableError) as unwrap_excinfo:
+        km.unwrap_checked_data_key(provider, make_wrapped(), context=make_context())
 
-    assert str(excinfo.value) == RESPONSE_MESSAGE
-
-
-def test_rewrap_to_a_new_key_that_cannot_be_opened_is_unavailable():
-    # The provider's new wrapped key is readable but holds another purpose.
-    provider = WrongPurposeRewrapProvider()
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-
-    with pytest.raises(KeyUnavailableError) as excinfo:
-        km.rewrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=PURPOSE
-        )
-
-    assert str(excinfo.value) == RESPONSE_MESSAGE
-
-
-def test_rewrap_to_a_missing_new_key_keeps_the_provider_error():
-    provider = ScriptedProvider(
-        method="rewrap",
-        result=make_wrapped(kek_version=2, wrapped_key=b"no-such-handle"),
-        kek_version=2,
-    )
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-
-    with pytest.raises(KeyUnavailableError) as excinfo:
-        km.rewrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=PURPOSE
-        )
-
-    assert type(excinfo.value) is KeyUnavailableError
-
-
-def test_rewrap_that_changes_the_data_key_is_unavailable():
-    provider = OtherDataKeyProvider()
-    generated = km.create_checked_data_key(provider, key_purpose=PURPOSE)
-
-    with pytest.raises(KeyUnavailableError) as excinfo:
-        km.rewrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=PURPOSE
-        )
-
-    assert str(excinfo.value) == RESPONSE_MESSAGE
+    assert str(create_excinfo.value) == PROVIDER_UNUSABLE_MESSAGE
+    assert str(unwrap_excinfo.value) == PROVIDER_UNUSABLE_MESSAGE
 
 
 @pytest.mark.parametrize(
@@ -858,51 +701,17 @@ def test_rewrap_that_changes_the_data_key_is_unavailable():
     ],
     ids=["runtime", "os", "unavailable", "data"],
 )
-def test_provider_exceptions_propagate_unchanged(error):
-    create_provider = ScriptedProvider(method="create", result=error)
-    unwrap_provider = ScriptedProvider(method="unwrap", result=error)
-    rewrap_provider = ScriptedProvider(method="rewrap", result=error)
-    # The same provider must create the key, so that its table can open it.
-    generated = km.create_checked_data_key(rewrap_provider, key_purpose=PURPOSE)
+def test_runtime_provider_exceptions_propagate_unchanged(error):
+    create_provider = ScriptedRuntime(result=error)
+    unwrap_provider = ScriptedRuntime(result=error)
 
     with pytest.raises(type(error)) as create_excinfo:
-        km.create_checked_data_key(create_provider, key_purpose=PURPOSE)
+        km.create_checked_data_key(create_provider, context=make_context())
     with pytest.raises(type(error)) as unwrap_excinfo:
-        km.unwrap_checked_data_key(
-            unwrap_provider, make_wrapped(), key_purpose=PURPOSE
-        )
-    with pytest.raises(type(error)) as rewrap_excinfo:
-        km.rewrap_checked_data_key(
-            rewrap_provider, generated.wrapped, key_purpose=PURPOSE
-        )
+        km.unwrap_checked_data_key(unwrap_provider, make_wrapped(), context=make_context())
 
     assert create_excinfo.value is error
     assert unwrap_excinfo.value is error
-    assert rewrap_excinfo.value is error
-
-
-BAD_PROVIDER_IDS = ["", "Fake", "1fake", "fake_vault", "fake vault", "a" * 65, None, 5]
-
-
-@pytest.mark.parametrize("provider_id", BAD_PROVIDER_IDS)
-def test_invalid_provider_id_is_a_provider_problem(provider_id):
-    provider = ScriptedProvider(provider_id=provider_id)
-    generated = km.create_checked_data_key(
-        FakeProvider(), key_purpose=PURPOSE
-    )
-
-    with pytest.raises(KeyUnavailableError) as create_excinfo:
-        km.create_checked_data_key(provider, key_purpose=PURPOSE)
-    with pytest.raises(KeyUnavailableError) as unwrap_excinfo:
-        km.unwrap_checked_data_key(provider, make_wrapped(), key_purpose=PURPOSE)
-    with pytest.raises(KeyUnavailableError) as rewrap_excinfo:
-        km.rewrap_checked_data_key(
-            provider, generated.wrapped, key_purpose=PURPOSE
-        )
-
-    assert str(create_excinfo.value) == PROVIDER_UNUSABLE_MESSAGE
-    assert str(unwrap_excinfo.value) == PROVIDER_UNUSABLE_MESSAGE
-    assert str(rewrap_excinfo.value) == PROVIDER_UNUSABLE_MESSAGE
 
 
 BYPASS_INPUTS = [
@@ -924,15 +733,29 @@ BYPASS_INPUTS = [
     ids=ids_of(BYPASS_INPUTS),
 )
 def test_bypass_built_wrapped_key_is_rejected_before_provider(wrapped):
-    provider = ScriptedProvider(method="unwrap", result=DEV_KEY_BYTES)
+    provider = ScriptedRuntime(result=DEV_KEY_BYTES)
 
-    with pytest.raises(EncryptedDataError) as unwrap_excinfo:
-        km.unwrap_checked_data_key(provider, wrapped, key_purpose=PURPOSE)
-    with pytest.raises(EncryptedDataError) as rewrap_excinfo:
-        km.rewrap_checked_data_key(provider, wrapped, key_purpose=PURPOSE)
+    with pytest.raises(EncryptedDataError) as excinfo:
+        km.unwrap_checked_data_key(provider, wrapped, context=make_context())
 
-    assert str(unwrap_excinfo.value) == REJECTED_MESSAGE
-    assert str(rewrap_excinfo.value) == REJECTED_MESSAGE
+    assert str(excinfo.value) == REJECTED_MESSAGE
+    assert provider.calls == []
+
+
+def test_stored_other_provider_id_is_rejected_before_provider_call():
+    provider = ScriptedRuntime(result=DEV_KEY_BYTES)
+    stored = km.wrapped_data_key_from_storage(
+        provider_id="other-vault",
+        kek_id=KEK_ID,
+        kek_version=KEK_VERSION,
+        wrapped_key=b"wrapped-test-bytes",
+    )
+
+    with pytest.raises(EncryptedDataError) as excinfo:
+        km.unwrap_checked_data_key(provider, stored, context=make_context())
+
+    assert str(excinfo.value) == REJECTED_MESSAGE
+    assert provider.calls == []
 
 
 def test_subclass_of_wrapped_data_key_is_a_caller_error():
@@ -942,25 +765,22 @@ def test_subclass_of_wrapped_data_key_is_a_caller_error():
         kek_version=KEK_VERSION,
         wrapped_key=b"wrapped-test-bytes",
     )
-    provider = FakeProvider()
+    provider = ScriptedRuntime(result=DEV_KEY_BYTES)
 
-    with pytest.raises(TypeError) as unwrap_excinfo:
-        km.unwrap_checked_data_key(provider, subclass_value, key_purpose=PURPOSE)
-    with pytest.raises(TypeError) as rewrap_excinfo:
-        km.rewrap_checked_data_key(provider, subclass_value, key_purpose=PURPOSE)
+    with pytest.raises(TypeError) as excinfo:
+        km.unwrap_checked_data_key(provider, subclass_value, context=make_context())
 
-    assert str(unwrap_excinfo.value) == "wrapped must be WrappedDataKey"
-    assert str(rewrap_excinfo.value) == "wrapped must be WrappedDataKey"
+    assert str(excinfo.value) == "wrapped must be WrappedDataKey"
+    assert provider.calls == []
 
 
 def test_bypass_built_wrapped_key_in_generated_key_is_unavailable():
-    provider = ScriptedProvider(
-        method="create",
+    provider = ScriptedRuntime(
         result=bypass_generated(DEV_KEY_BYTES, bypass_wrapped(kek_version=0)),
     )
 
     with pytest.raises(KeyUnavailableError) as excinfo:
-        km.create_checked_data_key(provider, key_purpose=PURPOSE)
+        km.create_checked_data_key(provider, context=make_context())
 
     assert str(excinfo.value) == RESPONSE_MESSAGE
 
@@ -968,22 +788,39 @@ def test_bypass_built_wrapped_key_in_generated_key_is_unavailable():
 # Secret exposure with a canary key
 
 
-CANARY_OBJECT_NAMES = ["generated-key", "dev-key", "dev-provider"]
+CANARY_OBJECT_NAMES = [
+    "generated-key",
+    "dev-key",
+    "dev-keyring",
+    "dev-provider",
+    "dev-maintenance",
+]
 
 
-def canary_object(name):
-    if name == "generated-key":
-        return km.GeneratedDataKey(plaintext_key=CANARY_KEY, wrapped=make_wrapped())
-    dev_key = DevKey(
+def canary_key():
+    return DevKey(
         key_purpose=PURPOSE,
         kek_id=KEK_ID,
         kek_version=KEK_VERSION,
         key_bytes=CANARY_KEY,
     )
+
+
+def canary_keyring():
+    return DevKeyring(environment="test", keys=(canary_key(),))
+
+
+def canary_object(name):
+    if name == "generated-key":
+        return km.GeneratedDataKey(plaintext_key=CANARY_KEY, wrapped=make_wrapped())
     if name == "dev-key":
-        return dev_key
+        return canary_key()
+    if name == "dev-keyring":
+        return canary_keyring()
     if name == "dev-provider":
-        return DevKeyProvider(environment="test", keys=(dev_key,))
+        return DevKeyProvider(keyring=canary_keyring())
+    if name == "dev-maintenance":
+        return DevMaintenanceKeyProvider(keyring=canary_keyring())
     raise AssertionError("unknown canary object")
 
 
@@ -1043,7 +880,15 @@ def build_bytearray_dev_key():
 
 
 def build_canary_environment():
-    DevKeyProvider(environment=CANARY_KEY, keys=())
+    DevKeyring(environment=CANARY_KEY, keys=())
+
+
+def build_canary_runtime_provider():
+    DevKeyProvider(keyring=CANARY_KEY)
+
+
+def build_canary_maintenance_provider():
+    DevMaintenanceKeyProvider(keyring=CANARY_KEY)
 
 
 EXCEPTION_CASES = [
@@ -1052,14 +897,23 @@ EXCEPTION_CASES = [
     (build_short_dev_key, ValueError),
     (build_bytearray_dev_key, TypeError),
     (build_canary_environment, TypeError),
+    (build_canary_runtime_provider, TypeError),
+    (build_canary_maintenance_provider, TypeError),
 ]
 
 
 @pytest.mark.parametrize(
     ("build", "error_type"),
     EXCEPTION_CASES,
-    ids=["short-generated", "bytearray-generated", "short-dev-key",
-         "bytearray-dev-key", "canary-environment"],
+    ids=[
+        "short-generated",
+        "bytearray-generated",
+        "short-dev-key",
+        "bytearray-dev-key",
+        "canary-environment",
+        "canary-runtime-provider",
+        "canary-maintenance-provider",
+    ],
 )
 def test_exception_text_does_not_show_key_bytes(build, error_type):
     with pytest.raises(error_type) as excinfo:
@@ -1096,6 +950,10 @@ def test_nested_dataclass_copy_is_refused(name):
     assert find_leaks(render_error(excinfo.value)) == []
 
 
+def pickle_in_list(obj):
+    return pickle.dumps([obj])
+
+
 @pytest.mark.parametrize("name", CANARY_OBJECT_NAMES)
 def test_pickle_and_copy_are_refused(name):
     obj = canary_object(name)
@@ -1106,10 +964,6 @@ def test_pickle_and_copy_are_refused(name):
             operation(obj)
         assert str(excinfo.value) == km.SECRET_COPY_ERROR
         assert find_leaks(render_error(excinfo.value)) == []
-
-
-def pickle_in_list(obj):
-    return pickle.dumps([obj])
 
 
 @pytest.mark.parametrize("name", CANARY_OBJECT_NAMES)
@@ -1133,7 +987,15 @@ def test_leak_detector_finds_a_planted_key():
     assert find_leaks(repr(CANARY_KEY)) != []
 
 
-# Production approval
+# Production approval of runtime providers
+
+
+class ApprovedRuntime(ScriptedRuntime):
+    pass
+
+
+class SubclassApprovedRuntime(ApprovedRuntime):
+    pass
 
 
 def approval_cases():
@@ -1141,8 +1003,8 @@ def approval_cases():
     cases.append(
         (
             "dev-id",
-            make_dev_provider(),
-            {"dev-in-memory": DevKeyProvider},
+            ScriptedRuntime(provider_id="dev-in-memory"),
+            {"dev-in-memory": ScriptedRuntime},
             KeyUnavailableError,
             NOT_APPROVED_MESSAGE,
         )
@@ -1150,20 +1012,26 @@ def approval_cases():
     cases.append(
         (
             "test-id",
-            ScriptedProvider(provider_id="test-vault"),
-            {"test-vault": ScriptedProvider},
+            ScriptedRuntime(provider_id="test-vault"),
+            {"test-vault": ScriptedRuntime},
             KeyUnavailableError,
             NOT_APPROVED_MESSAGE,
         )
     )
     cases.append(
-        ("empty-mapping", FakeProvider(), {}, KeyUnavailableError, NOT_APPROVED_MESSAGE)
+        (
+            "empty-mapping",
+            ScriptedRuntime(),
+            {},
+            KeyUnavailableError,
+            NOT_APPROVED_MESSAGE,
+        )
     )
     cases.append(
         (
             "unknown-id",
-            FakeProvider(),
-            {"other-vault": FakeProvider},
+            ScriptedRuntime(),
+            {"other-vault": ScriptedRuntime},
             KeyUnavailableError,
             NOT_APPROVED_MESSAGE,
         )
@@ -1171,7 +1039,7 @@ def approval_cases():
     cases.append(
         (
             "wrong-class",
-            FakeProvider(),
+            ScriptedRuntime(),
             {FAKE_PROVIDER_ID: DevKeyProvider},
             KeyUnavailableError,
             NOT_APPROVED_MESSAGE,
@@ -1181,7 +1049,7 @@ def approval_cases():
         (
             "mock-with-approved-name",
             mock.Mock(provider_id=FAKE_PROVIDER_ID),
-            {FAKE_PROVIDER_ID: FakeProvider},
+            {FAKE_PROVIDER_ID: ScriptedRuntime},
             KeyUnavailableError,
             NOT_APPROVED_MESSAGE,
         )
@@ -1190,7 +1058,7 @@ def approval_cases():
         (
             "magic-mock-with-approved-name",
             mock.MagicMock(provider_id=FAKE_PROVIDER_ID),
-            {FAKE_PROVIDER_ID: FakeProvider},
+            {FAKE_PROVIDER_ID: ScriptedRuntime},
             KeyUnavailableError,
             NOT_APPROVED_MESSAGE,
         )
@@ -1198,8 +1066,8 @@ def approval_cases():
     cases.append(
         (
             "subclass",
-            SubclassFakeProvider(),
-            {FAKE_PROVIDER_ID: FakeProvider},
+            SubclassApprovedRuntime(),
+            {FAKE_PROVIDER_ID: ApprovedRuntime},
             KeyUnavailableError,
             NOT_APPROVED_MESSAGE,
         )
@@ -1207,8 +1075,8 @@ def approval_cases():
     cases.append(
         (
             "invalid-provider-id",
-            ScriptedProvider(provider_id="Bad_Id"),
-            {FAKE_PROVIDER_ID: FakeProvider},
+            ScriptedRuntime(provider_id="Bad_Id"),
+            {FAKE_PROVIDER_ID: ScriptedRuntime},
             KeyUnavailableError,
             PROVIDER_UNUSABLE_MESSAGE,
         )
@@ -1221,7 +1089,9 @@ def approval_cases():
     tails_of(approval_cases()),
     ids=ids_of(approval_cases()),
 )
-def test_unapproved_provider_is_refused(provider_under_test, mapping, error_type, message):
+def test_unapproved_runtime_provider_is_refused(
+    provider_under_test, mapping, error_type, message
+):
     with pytest.raises(error_type) as excinfo:
         km.require_production_provider(provider_under_test, approved_providers=mapping)
 
@@ -1229,12 +1099,12 @@ def test_unapproved_provider_is_refused(provider_under_test, mapping, error_type
 
 
 MALFORMED_MAPPINGS = [
-    ("list", [(FAKE_PROVIDER_ID, FakeProvider)], TypeError, "approved_providers must be a mapping"),
+    ("list", [(FAKE_PROVIDER_ID, ScriptedRuntime)], TypeError, "approved_providers must be a mapping"),
     ("none", None, TypeError, "approved_providers must be a mapping"),
-    ("bad-id", {"Bad_Id": FakeProvider}, ValueError, "invalid provider_id"),
-    ("empty-id", {"": FakeProvider}, ValueError, "invalid provider_id"),
-    ("number-id", {5: FakeProvider}, TypeError, "provider_id must be str"),
-    ("instance-value", {FAKE_PROVIDER_ID: FakeProvider()}, TypeError, "approved adapter must be a class"),
+    ("bad-id", {"Bad_Id": ScriptedRuntime}, ValueError, "invalid provider_id"),
+    ("empty-id", {"": ScriptedRuntime}, ValueError, "invalid provider_id"),
+    ("number-id", {5: ScriptedRuntime}, TypeError, "provider_id must be str"),
+    ("instance-value", {FAKE_PROVIDER_ID: ScriptedRuntime()}, TypeError, "approved adapter must be a class"),
 ]
 
 
@@ -1245,24 +1115,27 @@ MALFORMED_MAPPINGS = [
 )
 def test_malformed_approval_mapping_is_a_caller_error(mapping, error_type, message):
     with pytest.raises(error_type) as excinfo:
-        km.require_production_provider(FakeProvider(), approved_providers=mapping)
+        km.require_production_provider(ScriptedRuntime(), approved_providers=mapping)
 
     assert str(excinfo.value) == message
 
 
-def test_exact_approved_class_is_accepted():
+def test_exact_approved_runtime_class_is_accepted():
     result = km.require_production_provider(
-        FakeProvider(), approved_providers={FAKE_PROVIDER_ID: FakeProvider}
+        ScriptedRuntime(), approved_providers={FAKE_PROVIDER_ID: ScriptedRuntime}
     )
 
     assert result is None
 
 
-def test_dev_provider_id_is_always_refused_even_if_mapped():
-    with pytest.raises(KeyUnavailableError) as excinfo:
-        km.require_production_provider(
-            make_dev_provider(),
-            approved_providers={"dev-in-memory": DevKeyProvider},
-        )
+def test_key_purpose_for_id_maps_only_approved_purposes():
+    assert km.key_purpose_for_id(1) == PURPOSE
+    assert km.key_purpose_for_id(2) == OTHER_PURPOSE
+    with pytest.raises(ValueError):
+        km.key_purpose_for_id(3)
+    with pytest.raises(TypeError):
+        km.key_purpose_for_id(True)
 
-    assert str(excinfo.value) == NOT_APPROVED_MESSAGE
+
+def test_scripted_runtime_has_no_rewrap_method():
+    assert hasattr(ScriptedRuntime(), "rewrap_data_key") is False
