@@ -22,6 +22,7 @@ from carelog.services.exceptions import (
     InputValidationError,
     ClientNotFoundError,
     ServiceNotFoundError,
+    VisitNotFoundError,
 )
 
 # Logger named after this module (carelog.api.errors).
@@ -94,9 +95,20 @@ async def service_not_found_handler(request: Request, exc: Exception) -> JSONRes
     )
 
 
+# The request refers to a visit that does not exist or belongs to another
+# worker.
+async def visit_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Request rejected: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_404_NOT_FOUND,
+        content={"detail": "Visit not found"},
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ClientNotFoundError, client_not_found_handler)
     app.add_exception_handler(ServiceNotFoundError, service_not_found_handler)
+    app.add_exception_handler(VisitNotFoundError, visit_not_found_handler)
     app.add_exception_handler(InactiveUserError, forbidden_handler)
     app.add_exception_handler(InvalidUserRoleError, forbidden_handler)
     app.add_exception_handler(UserNotFoundError, user_not_found_handler)
