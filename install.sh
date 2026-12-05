@@ -20,6 +20,21 @@ fail() {
 # for example in a Docker container. See README.md.
 
 check_system_postgres() {
+    # This installer is for development only. Production settings come from
+    # the deployment environment and migrations are run by the deployment.
+    case "${CARELOG_ENV:-}" in
+        development|test)
+            ;;
+        production|staging)
+            fail "install.sh is for development and must not run in production or staging"
+            ;;
+        *)
+            fail "CARELOG_ENV is not set to development or test. Run: export CARELOG_ENV=development"
+            ;;
+    esac
+    if [ -n "${AWS_LAMBDA_FUNCTION_NAME:-}" ] || [ -n "${AWS_LAMBDA_RUNTIME_API:-}" ] || [ -n "${LAMBDA_TASK_ROOT:-}" ]; then
+        fail "install.sh must not run on AWS Lambda"
+    fi
     if [ "$EUID" -eq 0 ]; then
         fail "Run as a regular user: bash install.sh"
     fi
@@ -51,12 +66,20 @@ check_system_postgres() {
 prepare_postgres_config() {
     chmod 600 .env
     "$PYTHON" - "$PG_DB_NAME" "$DB_USER" <<'PYTHON'
+import os
 import sys
 
+from carelog.database.database_settings import contains_role_secrets
 from carelog.database.postgres_connection import load_postgres_config
 
 database, user = sys.argv[1:]
 config = load_postgres_config()
+# The runtime settings must never hold migration or maintenance secrets. The
+# migration password is only asked interactively below.
+if contains_role_secrets(config, production=False):
+    raise SystemExit(".env must not contain migration or maintenance secrets")
+if contains_role_secrets(os.environ, production=False):
+    raise SystemExit("The environment must not contain migration or maintenance secrets")
 if config["CARELOG_PG_HOST"] not in ("127.0.0.1", "localhost"):
     raise SystemExit("Invalid CARELOG_PG_HOST in .env")
 if config["CARELOG_PG_DATABASE"] != database or config["CARELOG_PG_USER"] != user:

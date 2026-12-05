@@ -14,6 +14,10 @@ from tests.database_safety import (
 )
 from tests.postgres_helpers import insert_test_users
 
+# The runtime mode is mandatory. The test process runs in development mode
+# unless the environment already names a mode. Individual tests override it.
+os.environ.setdefault("CARELOG_ENV", "development")
+
 
 # PostgreSQL fixtures. Every test gets its own temporary database named
 # carelog_test_*, which is dropped after the test. Use a separate,

@@ -37,6 +37,7 @@ def test_load_config_missing_setting(tmp_path, monkeypatch):
 
 
 def test_get_postgres_connection(monkeypatch):
+    monkeypatch.setenv("CARELOG_ENV", "development")
     config = {
         "CARELOG_PG_HOST": "127.0.0.1",
         "CARELOG_PG_PORT": "5433",
@@ -79,6 +80,7 @@ def test_get_postgres_connection(monkeypatch):
 
 
 def test_get_postgres_connection_with_overrides(monkeypatch):
+    monkeypatch.setenv("CARELOG_ENV", "development")
     config = {
         "CARELOG_PG_HOST": "127.0.0.1",
         "CARELOG_PG_PORT": "5433",
