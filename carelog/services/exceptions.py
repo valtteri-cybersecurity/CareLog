@@ -53,3 +53,19 @@ class ServiceNotFoundError(ValueError):
 # code that catches that keeps working.
 class InvalidTargetUserError(InputValidationError, PermissionError):
     pass
+
+
+# Raised when another account already uses the email address. Letter case
+# does not matter. The message never contains the address.
+class DuplicateEmailError(InputValidationError):
+    pass
+
+
+# Raised when a change would leave no active admin.
+class LastActiveAdminError(InputValidationError):
+    pass
+
+
+# Raised when an admin tries to deactivate their own account.
+class SelfDeactivationError(InputValidationError):
+    pass

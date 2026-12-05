@@ -412,6 +412,97 @@ def test_check_app_permissions_rejects_excessive_privileges(app_database, grant_
         postgres_permissions.check_app_permissions(cursor, app_user)
 
 
+@pytest.mark.parametrize(
+    ("change_sql", "message"),
+    [
+        ("GRANT INSERT ON users TO {}", "excessive privilege: INSERT on users"),
+        ("GRANT UPDATE ON users TO {}", "excessive privilege: UPDATE on users"),
+        ("GRANT UPDATE (password_hash) ON users TO {}", "excessive privilege: UPDATE on users.password_hash"),
+        ("GRANT INSERT (password_hash) ON users TO {}", "excessive privilege: INSERT on users.password_hash"),
+        ("GRANT INSERT (is_active) ON users TO {}", "excessive privilege: INSERT on users.is_active"),
+        ("GRANT UPDATE (created_at) ON users TO {}", "excessive privilege: UPDATE on users.created_at"),
+        ("GRANT DELETE ON users TO {}", "excessive privilege: DELETE on users"),
+        ("REVOKE INSERT (email) ON users FROM {}", "missing privilege: INSERT on users.email"),
+        ("REVOKE UPDATE (is_active) ON users FROM {}", "missing privilege: UPDATE on users.is_active"),
+        ("REVOKE SELECT (display_name) ON users FROM {}", "cannot read users.display_name"),
+    ],
+)
+def test_check_app_permissions_rejects_wrong_user_privileges(app_database, change_sql, message):
+    cursor, app_user, connect_as_app = app_database
+    postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
+    cursor.execute(sql.SQL(change_sql).format(sql.Identifier(app_user)))
+
+    with pytest.raises(RuntimeError, match=message):
+        postgres_permissions.check_app_permissions(cursor, app_user)
+
+
+def test_app_account_user_writes_are_limited_to_allowed_columns(app_database, app_users):
+    cursor, app_user, connect_as_app = app_database
+    postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
+
+    connection = connect_as_app()
+    connection.autocommit = True
+
+    with connection, connection.cursor() as app_cursor:
+        # The allowed columns can be written
+        app_cursor.execute(
+            "INSERT INTO users (email, display_name, role) "
+            "VALUES ('new.worker.test@example.com', 'New Worker', 'worker') RETURNING id"
+        )
+        new_user_id = app_cursor.fetchone()[0]
+
+        app_cursor.execute(
+            "UPDATE users SET display_name = 'Changed Name', role = 'admin', is_active = FALSE "
+            "WHERE id = %s",
+            (new_user_id,),
+        )
+
+        # Password, id and the times are not writable, not even on insert
+        forbidden_insert_sql = [
+            (
+                "INSERT INTO users (email, display_name, password_hash) "
+                "VALUES ('pw.test@example.com', 'Pw', 'x')",
+                (),
+            ),
+            (
+                "INSERT INTO users (email, display_name, role, is_active) "
+                "VALUES ('off.test@example.com', 'Off', 'worker', FALSE)",
+                (),
+            ),
+            (
+                "INSERT INTO users (id, email, display_name) "
+                "VALUES (999, 'id.test@example.com', 'Id')",
+                (),
+            ),
+            (
+                "INSERT INTO users (email, display_name, created_at) "
+                "VALUES ('time.test@example.com', 'Time', CURRENT_TIMESTAMP)",
+                (),
+            ),
+        ]
+
+        forbidden_update_sql = [
+            ("UPDATE users SET password_hash = 'x' WHERE id = %s", (new_user_id,)),
+            ("UPDATE users SET id = 999 WHERE id = %s", (new_user_id,)),
+            ("UPDATE users SET created_at = CURRENT_TIMESTAMP WHERE id = %s", (new_user_id,)),
+            ("UPDATE users SET updated_at = CURRENT_TIMESTAMP WHERE id = %s", (new_user_id,)),
+            ("DELETE FROM users WHERE id = %s", (new_user_id,)),
+            ("TRUNCATE users", ()),
+        ]
+
+        for statement, values in forbidden_insert_sql + forbidden_update_sql:
+            assert_postgres_error(
+                app_cursor, psycopg.errors.InsufficientPrivilege, statement, values
+            )
+
+    cursor.execute(
+        "SELECT display_name, role, is_active, password_hash FROM users WHERE id = %s",
+        (new_user_id,),
+    )
+
+    assert cursor.fetchone() == ("Changed Name", "admin", False, None)
+
+
 @pytest.mark.parametrize("view_kind", ["VIEW", "MATERIALIZED VIEW"])
 @pytest.mark.parametrize("grant_to_public", [False, True], ids=["direct", "public"])
 def test_check_app_permissions_rejects_view_grants(app_database, view_kind, grant_to_public):
@@ -580,12 +671,17 @@ def test_app_account_cannot_change_schema(app_database):
         "SELECT password_hash FROM users",
         "INSERT INTO schema_migrations (version) VALUES (99)",
         "DELETE FROM schema_migrations",
-        # The users table can only be read, column by column. Locking a
-        # user row would need UPDATE (Phase 3 decides how to check users).
+        # The users table has only column privileges. Writes are limited
+        # to the columns granted by v016, so the password hash stays out.
         "INSERT INTO users (email, display_name, password_hash) VALUES ('a@b.c', 'A', 'x')",
-        "UPDATE users SET role = 'admin'",
+        # role and is_active may be changed now (v016), but nothing else
+        "UPDATE users SET password_hash = 'x'",
+        "UPDATE users SET id = 99",
+        "UPDATE users SET created_at = CURRENT_TIMESTAMP",
         "DELETE FROM users",
-        "SELECT id FROM users FOR SHARE",
+        # Row locks need UPDATE on some column, which v016 grants on the
+        # allowed columns. The locked password hash stays unreadable.
+        "SELECT password_hash FROM users FOR SHARE",
         # The created_by protection of v014 cannot be turned off
         "DROP TRIGGER trg_visits_created_by ON visits",
         "ALTER TABLE clients DISABLE TRIGGER trg_clients_created_by",

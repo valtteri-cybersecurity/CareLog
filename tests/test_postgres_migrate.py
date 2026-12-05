@@ -32,7 +32,10 @@ from tests.postgres_helpers import (
 )
 
 
-EXPECTED_VERSIONS = set(range(1, 16))
+EXPECTED_VERSIONS = set(range(1, 17))
+
+# The versions before the nullable password of v016
+VERSIONS_UNTIL_V015 = set(range(1, 16))
 
 # The versions before user tracking (v014)
 VERSIONS_UNTIL_V013 = set(range(1, 14))
@@ -614,7 +617,7 @@ def test_upgrade_from_v013_database(postgres_cursor, migration_database):
     # Users may exist already. v014 does not change the users table.
     user_id = insert_user(postgres_cursor)
 
-    # The first run adds v014 and v015, the second run changes nothing.
+    # The first run adds v014 to v016, the second run changes nothing.
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
 
@@ -677,6 +680,50 @@ def test_v015_preserves_legacy_history_and_reads_it_in_edit_order(
     assert second["new_content"] == "Second edit"
     assert first["edited_by_user_id"] == admin_id
     assert second["edited_by_user_id"] == worker_id
+
+
+def test_upgrade_from_v015_database_keeps_users_and_hashes(postgres_cursor, migration_database):
+    # v014 needs a transaction for LOCK TABLE, so the old database is built in one
+    with postgres_cursor.connection.transaction():
+        build_database_until(postgres_cursor, 15)
+
+    # The check accepts the v015 schema before the upgrade
+    postgres_migrate.validate_schema(postgres_cursor, VERSIONS_UNTIL_V015)
+
+    # An existing account keeps its password hash through the upgrade
+    user_id = insert_user(postgres_cursor)
+
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
+    postgres_migrate.validate_schema(postgres_cursor, EXPECTED_VERSIONS)
+
+    postgres_cursor.execute(
+        "SELECT email, password_hash, is_active FROM users WHERE id = %s",
+        (user_id,),
+    )
+
+    assert postgres_cursor.fetchone() == ("test.user@example.com", "test-only-hash", True)
+
+
+def test_run_migrations_allows_users_without_password(postgres_cursor, migration_database):
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    for column in get_columns(postgres_cursor, "users"):
+        if column[0] == "password_hash":
+            assert column[2] == "YES"
+
+    # An account without a password is valid after the fresh install
+    postgres_cursor.execute(
+        "INSERT INTO users (email, display_name, password_hash) "
+        "VALUES ('no.password.test@example.com', 'No Password', NULL) RETURNING id"
+    )
+    user_id = postgres_cursor.fetchone()[0]
+
+    postgres_cursor.execute("SELECT password_hash FROM users WHERE id = %s", (user_id,))
+
+    assert postgres_cursor.fetchone() == (None,)
 
 
 def test_v014_stops_when_records_have_unknown_creator(postgres_cursor, migration_database):
@@ -860,6 +907,12 @@ def test_run_migrations_rejects_missing_table(postgres_cursor, migration_databas
         (
             "DROP TRIGGER trg_visit_trip_legs_created_by ON visit_trip_legs",
             "Invalid triggers in table: visit_trip_legs",
+        ),
+        # Password of v016: an account may have no password, so the
+        # column must stay nullable
+        (
+            "ALTER TABLE users ALTER COLUMN password_hash SET NOT NULL",
+            "Invalid columns in table: users",
         ),
     ],
 )

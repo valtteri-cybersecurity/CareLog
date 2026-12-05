@@ -9,8 +9,7 @@ MIGRATION_USER = "carelog_migrator"
 # Table privileges of the application account. Grant only what the
 # repositories need. The user columns of v014 need no new privileges: a
 # foreign key to users is checked with the rights of the table owner.
-# The application has no UPDATE on users, so it cannot lock user rows
-# with SELECT ... FOR UPDATE or FOR SHARE.
+# The users table is not listed: it has only column privileges, below.
 APP_TABLE_PRIVILEGES = {
     "clients": ("SELECT", "INSERT", "UPDATE"),
     "services": ("SELECT", "INSERT", "UPDATE"),
@@ -28,6 +27,18 @@ APP_TABLE_PRIVILEGES = {
 # The application may read only these columns of users. It cannot read
 # password_hash.
 APP_USERS_COLUMNS = ("id", "email", "display_name", "role", "is_active")
+
+# Columns the application may give for a new user and change later. It
+# cannot write password_hash, id or the times, and it cannot delete users.
+APP_USERS_INSERT_COLUMNS = ("email", "display_name", "role")
+APP_USERS_UPDATE_COLUMNS = ("email", "display_name", "role", "is_active")
+
+# All column privileges of the application account on users.
+APP_USERS_PRIVILEGES = {
+    "SELECT": APP_USERS_COLUMNS,
+    "INSERT": APP_USERS_INSERT_COLUMNS,
+    "UPDATE": APP_USERS_UPDATE_COLUMNS,
+}
 
 # All table privileges in PostgreSQL 16.
 TABLE_PRIVILEGES = (
@@ -79,10 +90,11 @@ def grant_app_permissions(cursor, app_user, owner_user):
         query = sql.SQL("GRANT " + ", ".join(privileges) + " ON TABLE {} TO {}")
         cursor.execute(query.format(sql.Identifier(table), user))
 
-    query = sql.SQL(
-        "GRANT SELECT (" + ", ".join(APP_USERS_COLUMNS) + ") ON TABLE users TO {}"
-    )
-    cursor.execute(query.format(user))
+    for privilege, columns in APP_USERS_PRIVILEGES.items():
+        query = sql.SQL(
+            "GRANT " + privilege + " (" + ", ".join(columns) + ") ON TABLE users TO {}"
+        )
+        cursor.execute(query.format(user))
 
 
 def check_app_view_permissions(cursor, app_user):
@@ -120,6 +132,59 @@ def check_app_view_permissions(cursor, app_user):
                     f"Application account has excessive privilege: "
                     f"{privilege} on view {schema}.{view}. Manual review required"
                 )
+
+
+def check_app_users_columns(cursor, app_user):
+    # Every column of users must have exactly the listed privileges.
+    cursor.execute("""
+        SELECT a.attname
+        FROM pg_attribute AS a
+        WHERE a.attrelid = 'users'::regclass
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+        ORDER BY a.attnum
+    """)
+
+    columns = []
+
+    for row in cursor.fetchall():
+        columns.append(row[0])
+
+    for column in columns:
+        for privilege, allowed_columns in APP_USERS_PRIVILEGES.items():
+            cursor.execute(
+                "SELECT has_column_privilege(%s, 'users', %s, %s)",
+                (app_user, column, privilege),
+            )
+            has_privilege = cursor.fetchone()[0]
+
+            if column in allowed_columns:
+                if has_privilege:
+                    continue
+
+                if privilege == "SELECT":
+                    raise RuntimeError(
+                        f"Application account cannot read users.{column}"
+                    )
+
+                raise RuntimeError(
+                    f"Application account is missing privilege: "
+                    f"{privilege} on users.{column}"
+                )
+
+            if not has_privilege:
+                continue
+
+            if privilege == "SELECT":
+                raise RuntimeError(
+                    f"Application account can read users.{column}. "
+                    "Manual review required"
+                )
+
+            raise RuntimeError(
+                f"Application account has excessive privilege: "
+                f"{privilege} on users.{column}. Manual review required"
+            )
 
 
 def check_app_permissions(cursor, app_user):
@@ -288,6 +353,15 @@ def check_app_permissions(cursor, app_user):
                         "Manual review required"
                     )
 
+            # A privilege on the whole table is excessive also for the
+            # privileges that are allowed on some columns.
+            elif table == "users" and privilege in APP_USERS_PRIVILEGES:
+                if table_privilege:
+                    raise RuntimeError(
+                        f"Application account has excessive privilege: "
+                        f"{privilege} on {table}. Manual review required"
+                    )
+
             elif table_privilege or column_privilege:
                 raise RuntimeError(
                     f"Application account has excessive privilege: "
@@ -295,27 +369,7 @@ def check_app_permissions(cursor, app_user):
                 )
 
     if "users" in tables:
-        cursor.execute("""
-            SELECT a.attname, has_column_privilege(%s, 'users', a.attname, 'SELECT')
-            FROM pg_attribute AS a
-            WHERE a.attrelid = 'users'::regclass
-              AND a.attnum > 0
-              AND NOT a.attisdropped
-            ORDER BY a.attnum
-        """, (app_user,))
-
-        for column, can_read in cursor.fetchall():
-            if column in APP_USERS_COLUMNS:
-                if not can_read:
-                    raise RuntimeError(
-                        f"Application account cannot read users.{column}"
-                    )
-
-            elif can_read:
-                raise RuntimeError(
-                    f"Application account can read users.{column}. "
-                    "Manual review required"
-                )
+        check_app_users_columns(cursor, app_user)
 
     check_app_view_permissions(cursor, app_user)
 

@@ -6,8 +6,8 @@ def select_user(cursor: Cursor, user_id: int) -> dict | None:
     # Returns only the columns needed to check a user: never password_hash
     # or other personal data. Returns None if the user does not exist.
     #
-    # The row is not locked: the application account has no UPDATE on
-    # users, and SELECT ... FOR SHARE would need it.
+    # The row is not locked, so a change of the user by another request
+    # affects only the requests that start after it is committed.
 
     cursor.execute(
         """
