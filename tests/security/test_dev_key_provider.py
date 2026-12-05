@@ -937,6 +937,7 @@ def test_import_scan_finds_environment_and_file_access():
         SECURITY_ROOT / "dev_key_maintenance.py",
         SECURITY_ROOT / "key_registry.py",
         SECURITY_ROOT / "key_maintenance_policy.py",
+        SECURITY_ROOT / "envelope.py",
     ],
     ids=[
         "key-management",
@@ -946,6 +947,7 @@ def test_import_scan_finds_environment_and_file_access():
         "dev-key-maintenance",
         "key-registry",
         "key-maintenance-policy",
+        "envelope",
     ],
 )
 def test_key_management_modules_have_no_io_or_application_dependencies(path):

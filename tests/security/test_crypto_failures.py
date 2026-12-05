@@ -47,6 +47,7 @@ from carelog.security import aead
 from carelog.security import dev_key_maintenance
 from carelog.security import dev_key_provider
 from carelog.security import dev_keyring
+from carelog.security import envelope
 from carelog.security import errors
 from carelog.security import key_maintenance
 from carelog.security import key_management
@@ -1395,6 +1396,7 @@ import carelog.security.dev_keyring
 import carelog.security.dev_key_maintenance
 import carelog.security.key_registry
 import carelog.security.key_maintenance_policy
+import carelog.security.envelope
 
 import_events = list(events)
 
@@ -1491,6 +1493,7 @@ def test_use_leaves_no_new_module_state():
         (dev_keyring, []),
         (dev_key_provider, []),
         (dev_key_maintenance, []),
+        (envelope, []),
     ],
     ids=[
         "aead",
@@ -1501,6 +1504,7 @@ def test_use_leaves_no_new_module_state():
         "dev-keyring",
         "dev-key-provider",
         "dev-key-maintenance",
+        "envelope",
     ],
 )
 def test_module_holds_no_key_material_or_cache(module, expected_bytes_names):
