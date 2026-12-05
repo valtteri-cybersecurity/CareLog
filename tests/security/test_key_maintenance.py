@@ -477,6 +477,7 @@ RESTRICTED_MODULES = [
         "carelog.security.key_maintenance",
         ["carelog/security/dev_key_maintenance.py"],
     ),
+    ("carelog.security.key_maintenance_policy", []),
     ("carelog.security.dev_key_maintenance", []),
     ("carelog.security.dev_key_provider", []),
     (
@@ -618,6 +619,12 @@ PLANTED_REFERENCES = [
         ["carelog", "api"],
         "carelog.security.dev_keyring",
     ),
+    (
+        "from carelog.security.key_maintenance_policy import PrivilegedKeyPolicy",
+        "carelog/security/key_registry.py",
+        ["carelog", "security"],
+        "carelog.security.key_maintenance_policy",
+    ),
 ]
 
 
@@ -633,6 +640,7 @@ PLANTED_REFERENCES = [
         "relative-module-import",
         "dev-keyring-import",
         "string-name",
+        "registry-imports-policy",
     ],
 )
 def test_detector_finds_each_planted_restricted_reference(
@@ -681,7 +689,12 @@ def test_restricted_modules_are_referenced_only_where_allowed():
 # Capability names: only the two maintenance modules may use them
 
 
-CAPABILITY_NAMES = ["rewrap_checked_data_key", "rewrap_data_key", "key_maintenance"]
+CAPABILITY_NAMES = [
+    "rewrap_checked_data_key",
+    "rewrap_data_key",
+    "key_maintenance",
+    "key_maintenance_policy",
+]
 CAPABILITY_ALLOWED_PATHS = [
     "carelog/security/key_maintenance.py",
     "carelog/security/dev_key_maintenance.py",
@@ -877,8 +890,11 @@ def test_detector_finds_each_planted_forbidden_use(source):
     assert forbidden_items(tree, ["carelog", "security"]) != []
 
 
-def test_key_maintenance_has_no_key_material_or_development_dependencies():
-    path = PACKAGE_ROOT / "security" / "key_maintenance.py"
+@pytest.mark.parametrize(
+    "file_name", ["key_maintenance.py", "key_maintenance_policy.py"]
+)
+def test_key_maintenance_has_no_key_material_or_development_dependencies(file_name):
+    path = PACKAGE_ROOT / "security" / file_name
     tree = ast.parse(path.read_text(encoding="utf-8"))
     package_parts = list(path.relative_to(PROJECT_ROOT).parent.parts)
 
@@ -895,7 +911,11 @@ import sys
 {imports}
 
 loaded = []
-for name in ["carelog.security.key_maintenance", "carelog.security.dev_key_maintenance"]:
+for name in [
+    "carelog.security.key_maintenance",
+    "carelog.security.key_maintenance_policy",
+    "carelog.security.dev_key_maintenance",
+]:
     if name in sys.modules:
         loaded.append(name)
 print(json.dumps(loaded))
@@ -921,6 +941,7 @@ def loaded_maintenance_modules(imports):
 def test_fresh_import_of_the_runtime_side_loads_no_maintenance_module():
     imports = (
         "import carelog.security.key_management\n"
+        "import carelog.security.key_registry\n"
         "import carelog.security.dev_key_provider"
     )
 
@@ -931,4 +952,12 @@ def test_fresh_import_probe_sees_a_maintenance_import():
     # Control: the probe must notice the maintenance module when it is imported.
     assert loaded_maintenance_modules("import carelog.security.key_maintenance") == [
         "carelog.security.key_maintenance"
+    ]
+
+
+def test_fresh_import_probe_sees_a_maintenance_policy_import():
+    imports = "import carelog.security.key_maintenance_policy"
+
+    assert loaded_maintenance_modules(imports) == [
+        "carelog.security.key_maintenance_policy"
     ]

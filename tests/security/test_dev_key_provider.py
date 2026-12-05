@@ -935,6 +935,8 @@ def test_import_scan_finds_environment_and_file_access():
         SECURITY_ROOT / "dev_keyring.py",
         SECURITY_ROOT / "dev_key_provider.py",
         SECURITY_ROOT / "dev_key_maintenance.py",
+        SECURITY_ROOT / "key_registry.py",
+        SECURITY_ROOT / "key_maintenance_policy.py",
     ],
     ids=[
         "key-management",
@@ -942,6 +944,8 @@ def test_import_scan_finds_environment_and_file_access():
         "dev-keyring",
         "dev-key-provider",
         "dev-key-maintenance",
+        "key-registry",
+        "key-maintenance-policy",
     ],
 )
 def test_key_management_modules_have_no_io_or_application_dependencies(path):

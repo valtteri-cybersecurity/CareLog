@@ -1393,6 +1393,8 @@ import carelog.security.dev_key_provider
 import carelog.security.key_maintenance
 import carelog.security.dev_keyring
 import carelog.security.dev_key_maintenance
+import carelog.security.key_registry
+import carelog.security.key_maintenance_policy
 
 import_events = list(events)
 
