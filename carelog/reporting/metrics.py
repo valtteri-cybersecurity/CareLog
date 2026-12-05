@@ -113,6 +113,8 @@ def calculate_metrics(result, unique_client_count, company_expenses, customer_ex
     output = {}
     for identifier, metric in METRIC_REGISTRY.items():
         value = values[metric.numerator]
+        numerator = value
+        denominator = None
         calculable = True
         if metric.denominator is not None:
             denominator = values[metric.denominator]
@@ -122,5 +124,6 @@ def calculate_metrics(result, unique_client_count, company_expenses, customer_ex
             else:
                 value = Decimal(value) * Decimal(metric.multiplier) / Decimal(denominator)
         output[identifier] = assess_quality(value, metric.unit, values[metric.scope],
-                                            values[metric.valid], calculable, metric.data_type == "int")
+                                            values[metric.valid], calculable, metric.data_type == "int",
+                                            numerator, denominator)
     return output

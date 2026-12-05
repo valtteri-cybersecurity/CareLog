@@ -11,8 +11,20 @@ class MetricValue:
     valid_record_count: int
     missing_record_count: int
     coverage_percent: Decimal | None
+    numerator: int | Decimal | None = None
+    denominator: int | Decimal | None = None
 
     def __post_init__(self):
+        for component in (self.numerator, self.denominator):
+            if component is not None:
+                if type(component) is int:
+                    if component < 0:
+                        raise ValueError("Invalid metric component")
+                elif type(component) is Decimal:
+                    if not component.is_finite() or component < 0:
+                        raise ValueError("Invalid metric component")
+                else:
+                    raise ValueError("Invalid metric component")
         for count in (self.total_record_count, self.valid_record_count, self.missing_record_count):
             if type(count) is not int or count < 0:
                 raise ValueError("Invalid metric record count")
@@ -46,7 +58,8 @@ class MetricValue:
                 raise ValueError("Inconsistent metric quality")
 
 
-def assess_quality(value, unit, total, valid, calculable=True, empty_zero=False):
+def assess_quality(value, unit, total, valid, calculable=True, empty_zero=False,
+                   numerator=None, denominator=None):
     if type(total) is not int or type(valid) is not int or total < 0 or valid < 0 or valid > total:
         raise ValueError("Invalid metric record counts")
     missing = total - valid
@@ -61,4 +74,5 @@ def assess_quality(value, unit, total, valid, calculable=True, empty_zero=False)
             status = "partial"
     if status == "unavailable" or (status == "no_data" and not empty_zero):
         value = None
-    return MetricValue(value, unit, status, total, valid, missing, coverage)
+    return MetricValue(value, unit, status, total, valid, missing, coverage,
+                       numerator, denominator)

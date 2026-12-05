@@ -55,11 +55,14 @@ class ReportResult:
     expense_count: int
     total_amount: Decimal
     metrics: dict | None = None
+    coverage_known: bool = False
 
     def __post_init__(self):
         self.validate()
 
     def validate(self):
+        if type(self.coverage_known) is not bool:
+            raise ValueError("Invalid report coverage")
         count_fields = (
             "completed_visit_count", "completed_minutes", "completed_visits_without_duration",
             "planned_visit_count", "planned_minutes", "planned_visits_without_duration",

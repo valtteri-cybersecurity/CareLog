@@ -142,3 +142,40 @@ def test_engine_rejects_invalid_source_metrics(name, value):
     source.load.return_value = result
     with pytest.raises(ValueError):
         ReportEngine(source).generate(ReportRequest(1, result.period))
+
+
+def test_hourly_value_preserves_original_matched_duration_and_value():
+    result = replace(valid_result(), completed_visit_count=2, completed_minutes=120,
+                     completed_visits_without_value=1, service_value=Decimal("15.00"))
+    metrics = calculate(result, unique=1, value_duration=30)
+    hourly = metrics["value_per_visit_hour"]
+    assert hourly.value == Decimal("30")
+    assert hourly.numerator == Decimal("15.00")
+    assert hourly.denominator == 30
+    assert hourly.quality_status == "partial"
+    assert metrics["average_visit_value"].denominator == 1
+
+
+def test_empty_and_unavailable_ratios_keep_distinct_quality_states():
+    empty = calculate(valid_result())["value_per_visit_hour"]
+    assert empty.quality_status == "no_data"
+    assert empty.value is None
+    assert empty.numerator == Decimal("0")
+    assert empty.denominator == 0
+    missing_result = replace(valid_result(), completed_visit_count=1,
+                             completed_visits_without_duration=1,
+                             completed_visits_without_distance=1,
+                             completed_visits_without_value=1)
+    unavailable = calculate(missing_result, unique=1)["value_per_visit_hour"]
+    assert unavailable.quality_status == "unavailable"
+    assert unavailable.value is None
+    assert unavailable.missing_record_count == 1
+
+
+@pytest.mark.parametrize("component", [Decimal("NaN"), Decimal("Infinity"),
+                                        Decimal("-1"), -1, True, "1"])
+@pytest.mark.parametrize("field", ["numerator", "denominator"])
+def test_metric_components_reject_invalid_values(field, component):
+    metric = calculate(valid_result())["value_per_visit_hour"]
+    with pytest.raises(ValueError):
+        replace(metric, **{field: component})

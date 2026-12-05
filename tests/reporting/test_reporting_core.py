@@ -6,7 +6,7 @@ import pytest
 
 from carelog.reporting.engine import ReportEngine
 from carelog.reporting.models import ReportPeriod, ReportRequest
-from carelog.reporting.periods import make_period
+from carelog.reporting.periods import historical_periods, make_period
 from carelog.services import reporting_source
 from carelog.services.reports import sum_expense_rows, sum_visit_rows
 
@@ -70,6 +70,39 @@ def test_completion_and_clock_validation():
         make_period("day", datetime(2024, 1, 1))
     with pytest.raises(ValueError):
         make_period("invalid", NOW)
+
+
+@pytest.mark.parametrize("kind,anchor,comparison,expected", [
+    ("day", date(2024, 3, 5), "same_weekday_previous_week", (date(2024, 2, 27), date(2024, 2, 27))),
+    ("week", date(2024, 3, 4), "previous", (date(2024, 2, 26), date(2024, 3, 3))),
+    ("week", date(2021, 1, 4), "previous", (date(2020, 12, 28), date(2021, 1, 3))),
+    ("week", date(2024, 3, 4), "previous_month_daily_weekly", (date(2024, 2, 1), date(2024, 2, 29))),
+    ("month", date(2024, 3, 1), "previous", (date(2024, 2, 1), date(2024, 2, 29))),
+    ("month", date(2024, 2, 1), "same_month_previous_year", (date(2023, 2, 1), date(2023, 2, 28))),
+    ("quarter", date(2024, 1, 1), "previous", (date(2023, 10, 1), date(2023, 12, 31))),
+    ("year", date(2023, 1, 1), "previous", (date(2022, 1, 1), date(2022, 12, 31))),
+    ("rolling_7", date(2024, 3, 7), "previous", (date(2024, 2, 23), date(2024, 2, 29))),
+])
+def test_historical_periods_follow_calendar_boundaries(kind, anchor, comparison, expected):
+    now = datetime(2025, 1, 2, tzinfo=timezone.utc)
+    period = make_period(kind, now, anchor)
+    history = historical_periods(period, comparison, now)
+    assert len(history) == 1
+    assert (history[0].start_date, history[0].end_date) == expected
+
+
+def test_historical_average_periods_are_individual_completed_days():
+    period = make_period("day", NOW, date(2024, 3, 2))
+    history = historical_periods(period, "previous_30_days", NOW)
+    assert len(history) == 30
+    assert history[0].start_date == date(2024, 3, 1)
+    assert history[-1].start_date == date(2024, 2, 1)
+
+
+def test_history_rejects_future_current_period():
+    period = make_period("month", NOW, date(2024, 4, 1))
+    with pytest.raises(ValueError):
+        historical_periods(period, "previous", NOW)
 
 
 def visit_row():
@@ -205,3 +238,26 @@ def test_engine_rejects_invalid_source_result():
     source.load.return_value = None
     with pytest.raises(ValueError):
         ReportEngine(source).generate(request())
+
+
+def test_multiple_reports_share_one_authorized_snapshot(monkeypatch):
+    connection, calls, visits, expenses = install_source(monkeypatch)
+    results = ReportEngine(reporting_source.PostgresReportDataSource()).generate_many(
+        (request(), request())
+    )
+    assert len(results) == 2
+    assert calls == ["authorize", "visits", "expenses", "visits", "expenses"]
+    connection.cursor.return_value.execute.assert_called_once_with(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    )
+    assert visits.call_count == 2
+    assert expenses.call_count == 2
+    connection.close.assert_called_once()
+
+
+def test_multiple_reports_reject_different_actors_before_loading():
+    source = Mock()
+    other = ReportRequest(43, request().period)
+    with pytest.raises(ValueError):
+        ReportEngine(source).generate_many((request(), other))
+    source.load_many.assert_not_called()
