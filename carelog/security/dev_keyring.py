@@ -12,14 +12,11 @@ read after the program ends. Separate processes can read each other's data only
 if their caller gives them the same keys.
 
 Key lifecycle. The keys of a keyring cannot be changed after it is created. A
-change is made by creating a new keyring with a new tuple of keys.
-
-    active      the highest version of a key. It wraps and unwraps.
-    older       a lower version. It only unwraps.
-    retired     a version created with retired=True. It cannot be used.
-    removed     a version that is left out. It cannot be used.
-
-If the highest version is retired, no older version takes its place.
+change is made by creating a new keyring with a new tuple of keys. Every key has
+one of the states of key_lifecycle.py. A purpose may have several kek_ids but at
+most one active key, and no version of a kek_id may be above its active version.
+A key that is left out cannot be used at all. If a purpose has no active key, no
+older key takes its place.
 """
 
 import secrets
@@ -33,6 +30,10 @@ from carelog.security.aead import NONCE_BYTE_LENGTH
 from carelog.security.aead import TAG_BYTE_LENGTH
 from carelog.security.errors import EncryptedDataError
 from carelog.security.errors import KeyUnavailableError
+from carelog.security.key_lifecycle import APPROVED_KEY_STATES
+from carelog.security.key_lifecycle import KEY_STATE_ACTIVE
+from carelog.security.key_lifecycle import USABLE_KEY_STATES
+from carelog.security.key_lifecycle import is_rewrap_source_state
 from carelog.security.key_management import REJECTED_KEY_DATA_ERROR
 from carelog.security.key_management import SECRET_CHANGE_ERROR
 from carelog.security.key_management import SECRET_COPY_ERROR
@@ -60,7 +61,8 @@ ENVIRONMENT_TYPE_ERROR = "environment must be str"
 ENVIRONMENT_VALUE_ERROR = "development key provider is not allowed here"
 KEY_BYTES_TYPE_ERROR = "key_bytes must be bytes"
 KEY_BYTES_VALUE_ERROR = "invalid key_bytes length"
-RETIRED_TYPE_ERROR = "retired must be bool"
+KEY_STATE_TYPE_ERROR = "key_state must be str"
+KEY_STATE_VALUE_ERROR = "unsupported key_state"
 KEYS_TYPE_ERROR = "keys must be a tuple of DevKey"
 KEYS_VALUE_ERROR = "invalid development keys"
 KEYRING_TYPE_ERROR = "keyring must be DevKeyring"
@@ -78,7 +80,7 @@ class DevKey:
         "_kek_id",
         "_kek_version",
         "_key_bytes",
-        "_retired",
+        "_key_state",
     )
 
     def __init__(
@@ -88,7 +90,7 @@ class DevKey:
         kek_id: str,
         kek_version: int,
         key_bytes: bytes,
-        retired: bool = False,
+        key_state: str = KEY_STATE_ACTIVE,
     ) -> None:
         check_key_purpose(key_purpose)
         check_kek_id(kek_id)
@@ -97,15 +99,17 @@ class DevKey:
             raise TypeError(KEY_BYTES_TYPE_ERROR)
         if len(key_bytes) != KEY_BYTE_LENGTH:
             raise ValueError(KEY_BYTES_VALUE_ERROR)
-        if type(retired) is not bool:
-            raise TypeError(RETIRED_TYPE_ERROR)
+        if type(key_state) is not str:
+            raise TypeError(KEY_STATE_TYPE_ERROR)
+        if key_state not in APPROVED_KEY_STATES:
+            raise ValueError(KEY_STATE_VALUE_ERROR)
 
         # object.__setattr__ is needed because __setattr__ below refuses.
         object.__setattr__(self, "_key_purpose", key_purpose)
         object.__setattr__(self, "_kek_id", kek_id)
         object.__setattr__(self, "_kek_version", kek_version)
         object.__setattr__(self, "_key_bytes", key_bytes)
-        object.__setattr__(self, "_retired", retired)
+        object.__setattr__(self, "_key_state", key_state)
 
     def __setattr__(self, name: str, value: object) -> NoReturn:
         # The values were checked in __init__, so no later change is allowed.
@@ -135,9 +139,9 @@ class DevKey:
         return self._key_bytes
 
     @property
-    def retired(self) -> bool:
-        """Tell whether this version may no longer be used."""
-        return self._retired
+    def key_state(self) -> str:
+        """Return the lifecycle state of the key."""
+        return self._key_state
 
     def __repr__(self) -> str:
         # A fixed text keeps the key out of logs and debug output.
@@ -150,7 +154,11 @@ class DevKey:
 
 
 def generate_dev_key(
-    *, key_purpose: str, kek_id: str, kek_version: int
+    *,
+    key_purpose: str,
+    kek_id: str,
+    kek_version: int,
+    key_state: str = KEY_STATE_ACTIVE,
 ) -> DevKey:
     """Return a new development key with random key bytes."""
     return DevKey(
@@ -158,6 +166,7 @@ def generate_dev_key(
         kek_id=kek_id,
         kek_version=kek_version,
         key_bytes=secrets.token_bytes(KEY_BYTE_LENGTH),
+        key_state=key_state,
     )
 
 
@@ -209,21 +218,14 @@ class DevKeyring:
         raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
 
     def find_active_key(self, key_purpose: str) -> DevKey:
-        """Return the highest key version of the purpose or fail."""
-        active_key = None
+        """Return the one active key of the purpose or fail."""
         for key in self.keys:
             if key.key_purpose != key_purpose:
                 continue
-            if active_key is None or key.kek_version > active_key.kek_version:
-                active_key = key
-
-        if active_key is None:
-            raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
-        # Falling back to an older version would silently undo a rotation.
-        if active_key.retired:
-            raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
-
-        return active_key
+            if key.key_state == KEY_STATE_ACTIVE:
+                return key
+        # Falling back to an older key would silently undo a rotation.
+        raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
 
 
 def check_keyring(keyring: DevKeyring) -> None:
@@ -261,7 +263,40 @@ def wrap_with_key(
 def unwrap_with_keyring(
     keyring: DevKeyring, wrapped: WrappedDataKey, context: KeyContext
 ) -> bytes:
-    """Check a wrapped key and decrypt it, or reject it."""
+    """Check a wrapped key and decrypt it for the runtime, or reject it."""
+    key = _find_wrapping_key(keyring, wrapped, context)
+    if key.key_state not in USABLE_KEY_STATES:
+        raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
+
+    # Another scope builds other AAD bytes, so decryption then fails.
+    return _decrypt_data_key(key, wrapped.wrapped_key, context.scope_id)
+
+
+def unwrap_for_rewrap(
+    keyring: DevKeyring,
+    wrapped: WrappedDataKey,
+    context: KeyContext,
+    *,
+    is_quarantine_authorized: bool,
+) -> bytes:
+    """Decrypt the source of a simulated rewrap, for maintenance only.
+
+    A real key service does this internally and never releases the data key.
+    """
+    key = _find_wrapping_key(keyring, wrapped, context)
+    is_allowed = is_rewrap_source_state(
+        key.key_state, is_quarantine_authorized=is_quarantine_authorized
+    )
+    if not is_allowed:
+        raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
+
+    return _decrypt_data_key(key, wrapped.wrapped_key, context.scope_id)
+
+
+def _find_wrapping_key(
+    keyring: DevKeyring, wrapped: WrappedDataKey, context: KeyContext
+) -> DevKey:
+    """Return the key that a stored wrapped key names, or reject it."""
     check_wrapped_data_key(wrapped)
     check_key_context(context)
     if wrapped.provider_id != DEV_PROVIDER_ID:
@@ -271,11 +306,8 @@ def unwrap_with_keyring(
     # A key of one purpose must never open data of another purpose.
     if key.key_purpose != context.key_purpose:
         raise EncryptedDataError(REJECTED_KEY_DATA_ERROR)
-    if key.retired:
-        raise KeyUnavailableError(KEY_NOT_AVAILABLE_ERROR)
 
-    # Another scope builds other AAD bytes, so decryption then fails.
-    return _decrypt_data_key(key, wrapped.wrapped_key, context.scope_id)
+    return key
 
 
 def _check_environment(environment: str) -> None:
@@ -302,6 +334,7 @@ def _check_keys(keys: tuple[DevKey, ...]) -> None:
         for other_key in checked_keys:
             _check_key_pair(key, other_key)
         checked_keys.append(key)
+    _check_active_epochs(keys)
 
 
 def _check_key_pair(first: DevKey, second: DevKey) -> None:
@@ -312,8 +345,12 @@ def _check_key_pair(first: DevKey, second: DevKey) -> None:
     # One kek_id belongs to only one purpose.
     if same_id and not same_purpose:
         raise ValueError(KEYS_VALUE_ERROR)
-    # One purpose has only one kek_id.
-    if same_purpose and not same_id:
+    # One purpose has at most one active key.
+    both_active = (
+        first.key_state == KEY_STATE_ACTIVE
+        and second.key_state == KEY_STATE_ACTIVE
+    )
+    if same_purpose and both_active:
         raise ValueError(KEYS_VALUE_ERROR)
     # Each version of a key may be listed only once.
     if same_id and first.kek_version == second.kek_version:
@@ -321,6 +358,18 @@ def _check_key_pair(first: DevKey, second: DevKey) -> None:
     # Every purpose and version needs its own independent key bytes.
     if first.key_bytes == second.key_bytes:
         raise ValueError(KEYS_VALUE_ERROR)
+
+
+def _check_active_epochs(keys: tuple[DevKey, ...]) -> None:
+    """Raise ValueError if a version is above the active one of its kek_id."""
+    for active_key in keys:
+        if active_key.key_state != KEY_STATE_ACTIVE:
+            continue
+        for other_key in keys:
+            if other_key.kek_id != active_key.kek_id:
+                continue
+            if other_key.kek_version > active_key.kek_version:
+                raise ValueError(KEYS_VALUE_ERROR)
 
 
 def _build_wrap_aad(key: DevKey, scope_id: bytes) -> bytes:

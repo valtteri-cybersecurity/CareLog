@@ -29,6 +29,8 @@ MFA = km.KEY_PURPOSE_AUTHENTICATOR_SEED
 PROVIDER_ID = "fake-kms"
 BUSINESS_KEK_ID = "business-kek"
 MFA_KEK_ID = "mfa-kek"
+QUARANTINE_BUSINESS_KEK_ID = "business-quarantine-kek"
+QUARANTINE_MFA_KEK_ID = "mfa-quarantine-kek"
 PROFILE = "kms-context-v1"
 SCOPE_ID = bytes(range(0xA0, 0xB0))
 
@@ -119,7 +121,11 @@ def active_entries():
 
 
 def full_entries():
-    """Return one entry for every purpose and key state."""
+    """Return one entry for every purpose and key state.
+
+    The quarantined entry has its own kek_id, because the versions of the
+    main kek_id are all used by the other states.
+    """
     entries = []
     for key_purpose in [BUSINESS, MFA]:
         entries.append(make_entry(key_purpose=key_purpose, kek_version=4))
@@ -135,7 +141,18 @@ def full_entries():
         )
         entries.append(
             make_entry(
-                key_purpose=key_purpose, kek_version=1, key_state="retired"
+                key_purpose=key_purpose, kek_version=1, key_state="destroyed"
+            )
+        )
+        quarantine_kek_id = QUARANTINE_BUSINESS_KEK_ID
+        if key_purpose == MFA:
+            quarantine_kek_id = QUARANTINE_MFA_KEK_ID
+        entries.append(
+            make_entry(
+                key_purpose=key_purpose,
+                kek_id=quarantine_kek_id,
+                kek_version=1,
+                key_state="quarantined",
             )
         )
     return entries
@@ -398,7 +415,9 @@ def test_registry_rejects_two_active_entries(key_purpose):
         make_registry(entries)
 
 
-@pytest.mark.parametrize("key_state", ["decrypt-only", "disabled", "retired"])
+@pytest.mark.parametrize(
+    "key_state", ["decrypt-only", "quarantined", "disabled", "destroyed"]
+)
 def test_registry_rejects_purpose_without_active_entry(key_state):
     entries = [make_entry(), make_entry(key_purpose=MFA, key_state=key_state)]
 
@@ -412,7 +431,9 @@ def test_registry_rejects_missing_purpose(key_purpose):
         make_registry([make_entry(key_purpose=key_purpose)])
 
 
-@pytest.mark.parametrize("key_state", ["decrypt-only", "disabled", "retired"])
+@pytest.mark.parametrize(
+    "key_state", ["decrypt-only", "quarantined", "disabled", "destroyed"]
+)
 def test_registry_rejects_version_above_the_active_one(key_state):
     entries = active_entries()
     entries.append(make_entry(kek_version=5, key_state=key_state))
@@ -478,7 +499,7 @@ UNAVAILABLE_REFERENCES = [
     ("unknown-kek", {"kek_id": "other-kek"}),
     ("unknown-epoch", {"kek_version": 5}),
     ("disabled-epoch", {"kek_version": 2}),
-    ("retired-epoch", {"kek_version": 1}),
+    ("destroyed-epoch", {"kek_version": 1}),
     ("kek-of-other-purpose", {"kek_id": MFA_KEK_ID}),
     ("purpose-of-other-kek", {"key_purpose": MFA}),
     ("unknown-profile", {"context_profile": "kms-context-v2"}),
@@ -596,7 +617,7 @@ def test_init_cannot_be_called_a_second_time():
     )
 
     with pytest.raises(AttributeError, match=CHANGE_MESSAGE):
-        entry.__init__(**entry_values(key_state="retired"))
+        entry.__init__(**entry_values(key_state="destroyed"))
     with pytest.raises(AttributeError, match=CHANGE_MESSAGE):
         registry.__init__(environment="production", entries=active_entries())
     with pytest.raises(AttributeError, match=CHANGE_MESSAGE):
@@ -793,7 +814,7 @@ def test_encryption_context_rejects_unregistered_entry():
         registry.build_encryption_context(context=context, entry=make_entry())
 
 
-@pytest.mark.parametrize("key_state", ["disabled", "retired"])
+@pytest.mark.parametrize("key_state", ["disabled", "destroyed", "quarantined"])
 def test_encryption_context_rejects_unusable_entry(key_state):
     registry = make_registry()
     context = km.KeyContext(scope_id=SCOPE_ID, key_purpose=BUSINESS)
@@ -853,7 +874,7 @@ OPERATIONS = [
     "",
 ] + ADMINISTRATION_OPERATIONS
 PURPOSES = [BUSINESS, MFA]
-STATES = ["active", "decrypt-only", "disabled", "retired"]
+STATES = ["active", "decrypt-only", "quarantined", "disabled", "destroyed"]
 
 # Every allowed combination is written out. All other combinations are denied.
 EXPECTED_RUNTIME = [
@@ -1018,7 +1039,7 @@ def test_runtime_policy_data_cannot_be_changed():
     with pytest.raises(AttributeError):
         kr.RUNTIME_GRANTS.add(("reseal", "Decrypt", BUSINESS))
     with pytest.raises(TypeError):
-        kr.RUNTIME_OPERATION_STATES["Decrypt"] = frozenset({"retired"})
+        kr.RUNTIME_OPERATION_STATES["Decrypt"] = frozenset({"destroyed"})
 
 
 # Runtime and maintenance capabilities are separate

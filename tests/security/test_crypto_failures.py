@@ -48,9 +48,15 @@ from carelog.security import dev_key_maintenance
 from carelog.security import dev_key_provider
 from carelog.security import dev_keyring
 from carelog.security import envelope
+from carelog.security import envelope_reseal
+from carelog.security import envelope_verifier
 from carelog.security import errors
+from carelog.security import key_lifecycle
 from carelog.security import key_maintenance
 from carelog.security import key_management
+from carelog.security import key_retirement
+from carelog.security import key_rotation
+from carelog.security import kms_key_provider
 from carelog.security.errors import EncryptedDataError
 
 
@@ -1397,6 +1403,12 @@ import carelog.security.dev_key_maintenance
 import carelog.security.key_registry
 import carelog.security.key_maintenance_policy
 import carelog.security.envelope
+import carelog.security.key_lifecycle
+import carelog.security.kms_key_provider
+import carelog.security.key_rotation
+import carelog.security.envelope_reseal
+import carelog.security.envelope_verifier
+import carelog.security.key_retirement
 
 import_events = list(events)
 
@@ -1494,6 +1506,12 @@ def test_use_leaves_no_new_module_state():
         (dev_key_provider, []),
         (dev_key_maintenance, []),
         (envelope, []),
+        (key_lifecycle, []),
+        (kms_key_provider, []),
+        (key_rotation, []),
+        (envelope_reseal, []),
+        (envelope_verifier, []),
+        (key_retirement, []),
     ],
     ids=[
         "aead",
@@ -1505,6 +1523,12 @@ def test_use_leaves_no_new_module_state():
         "dev-key-provider",
         "dev-key-maintenance",
         "envelope",
+        "key-lifecycle",
+        "kms-key-provider",
+        "key-rotation",
+        "envelope-reseal",
+        "envelope-verifier",
+        "key-retirement",
     ],
 )
 def test_module_holds_no_key_material_or_cache(module, expected_bytes_names):
