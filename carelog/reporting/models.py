@@ -56,6 +56,7 @@ class ReportResult:
     total_amount: Decimal
     metrics: dict | None = None
     coverage_known: bool = False
+    metric_versions: dict | None = None
 
     def __post_init__(self):
         self.validate()
@@ -63,6 +64,14 @@ class ReportResult:
     def validate(self):
         if type(self.coverage_known) is not bool:
             raise ValueError("Invalid report coverage")
+        if self.metric_versions is not None:
+            if type(self.metric_versions) is not dict or self.metrics is None:
+                raise ValueError("Invalid report metric versions")
+            if set(self.metric_versions) != set(self.metrics):
+                raise ValueError("Invalid report metric versions")
+            for version in self.metric_versions.values():
+                if type(version) is not str or not version or len(version) > 32:
+                    raise ValueError("Invalid report metric version")
         count_fields = (
             "completed_visit_count", "completed_minutes", "completed_visits_without_duration",
             "planned_visit_count", "planned_minutes", "planned_visits_without_duration",

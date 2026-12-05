@@ -222,7 +222,11 @@ def test_engine_respects_source_coverage(known):
                 result = ReportResult(period=request.period, **visits, **sum_expense_rows([]))
                 assert result.coverage_known is False
                 metrics = calculate_metrics(result, 1, Decimal(0), Decimal(0), 0, 0)
-                results.append(replace(result, metrics=metrics, coverage_known=known))
+                versions = {}
+                for metric_id in metrics:
+                    versions[metric_id] = "1"
+                results.append(replace(result, metrics=metrics, metric_versions=versions,
+                                       coverage_known=known))
             return tuple(results)
 
     now = datetime(2026, 4, 2, tzinfo=timezone.utc)

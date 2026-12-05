@@ -5,7 +5,7 @@ from decimal import Decimal
 from carelog.database.postgres_connection import get_postgres_connection
 from carelog.database.repositories.select_expense_report_rows import select_expense_report_rows
 from carelog.database.repositories.select_visit_report_rows import select_visit_report_rows
-from carelog.reporting.metrics import calculate_metrics
+from carelog.reporting.metrics import METRIC_REGISTRY, calculate_metrics
 from carelog.reporting.models import ReportPeriod, ReportRequest, ReportResult
 from carelog.reporting.periods import MAX_PERIOD_DAYS
 from carelog.services.reports import sum_expense_rows, sum_visit_rows
@@ -86,4 +86,7 @@ class PostgresReportDataSource:
         metrics = calculate_metrics(result, unique_client_count, company_expenses,
                                     customer_expenses, classified_expense_count,
                                     value_duration_minutes)
-        return replace(result, metrics=metrics)
+        versions = {}
+        for identifier, definition in METRIC_REGISTRY.items():
+            versions[identifier] = definition.calculation_version
+        return replace(result, metrics=metrics, metric_versions=versions)

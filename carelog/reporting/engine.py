@@ -25,6 +25,19 @@ class ReportEngine:
     def analyze(self, observations, window=3, forecast_period=None):
         return analyze_observations(observations, window, forecast_period)
 
+    def generate_insights(self, request, history_periods=(), goals=(), config=None, now=None):
+        from carelog.reporting.insights import generate_insights
+
+        self._validate_request(request)
+        if not isinstance(history_periods, (tuple, list)) or len(history_periods) > 30:
+            raise ValueError("Invalid insight history")
+        requests = []
+        for period in history_periods:
+            requests.append(ReportRequest(request.actor_user_id, period))
+        requests.append(request)
+        reports = self.generate_many(tuple(requests))
+        return generate_insights(reports[-1], reports[:-1], goals, config, now)
+
     def compare(self, request, metric_id, comparison_type, now, activity):
         self._validate_request(request)
         if type(metric_id) is not str or metric_id not in METRIC_REGISTRY:
@@ -47,7 +60,10 @@ class ReportEngine:
         for result in results:
             if result.metrics is None:
                 raise ValueError("Report metrics are unavailable")
-            observations.append(ComparisonObservation(metric_id, definition.calculation_version,
+            version = "unknown"
+            if result.metric_versions is not None:
+                version = result.metric_versions[metric_id]
+            observations.append(ComparisonObservation(metric_id, version,
                                                       result.period, result.metrics[metric_id],
                                                       result.coverage_known))
         result = compare_observations(observations[0], observations[1:], comparison_type,
