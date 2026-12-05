@@ -36,6 +36,12 @@ class ClientNotFoundError(ValueError):
     pass
 
 
+# Raised when a record refers to a visit that does not exist, or to another
+# worker's visit.
+class VisitNotFoundError(ValueError):
+    pass
+
+
 # Raised when a record refers to a service that does not exist.
 class ServiceNotFoundError(ValueError):
     pass
