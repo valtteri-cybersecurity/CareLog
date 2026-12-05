@@ -1,10 +1,14 @@
+from datetime import date
+
 from carelog.database.postgres_connection import get_postgres_connection
 from carelog.database.repositories.insert_visit_note import insert_visit_note
+from carelog.database.repositories.select_client_notes import select_client_notes
 from carelog.database.repositories.select_visit import select_visit
+from carelog.database.repositories.select_visit_note import select_visit_note
 from carelog.database.repositories.select_visit_notes import select_visit_notes
 from carelog.database.repositories.select_visit_note_history import select_visit_note_history
 from carelog.database.repositories.update_visit_note import update_visit_note_record
-from carelog.services.exceptions import InputValidationError
+from carelog.services.exceptions import InputValidationError, VisitNotFoundError
 from carelog.services.user_validation import (
     get_active_user,
     get_owner_filter,
@@ -57,10 +61,10 @@ def add_visit_note(actor_user_id: int, visit_id: int, content: str) -> int:
     # A note can be added to a visit in any status.
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
     # Content validation
 
@@ -89,7 +93,7 @@ def add_visit_note(actor_user_id: int, visit_id: int, content: str) -> int:
         )
 
         if visit is None:
-            raise ValueError("Visit not found")
+            raise VisitNotFoundError("Visit not found")
 
         note_id = insert_visit_note(
             cursor,
@@ -130,10 +134,10 @@ def get_visit_notes(actor_user_id: int, visit_id: int) -> list[dict]:
     # an empty list. Notes are returned for visits in any status.
 
     if type(visit_id) is not int:
-        raise ValueError("Visit ID must be an integer")
+        raise InputValidationError("Visit ID must be an integer")
 
     if visit_id <= 0:
-        raise ValueError("Visit ID must be positive")
+        raise InputValidationError("Visit ID must be positive")
 
     # Database operation
 
@@ -150,6 +154,143 @@ def get_visit_notes(actor_user_id: int, visit_id: int) -> list[dict]:
         notes = select_visit_notes(cursor, visit_id, owner_user_id)
 
         return notes
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+
+def find_visit_notes(actor_user_id: int, visit_id: int) -> list[dict] | None:
+
+    # The notes of a visit, oldest first. Unlike get_visit_notes(), a visit
+    # without notes is told apart from a missing one: None means that the
+    # visit does not exist or belongs to another worker.
+
+    validate_user_id(actor_user_id)
+
+    if type(visit_id) is not int:
+        raise InputValidationError("Visit ID must be an integer")
+
+    if visit_id <= 0:
+        raise InputValidationError("Visit ID must be positive")
+
+    # Database operation
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_postgres_connection()
+        cursor = connection.cursor()
+
+        actor = get_active_user(cursor, actor_user_id)
+        owner_user_id = get_owner_filter(actor, None)
+
+        visit = select_visit(cursor, visit_id, owner_user_id=owner_user_id)
+
+        if visit is None:
+            return None
+
+        return select_visit_notes(cursor, visit_id, owner_user_id)
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+
+def find_visit_note(actor_user_id: int, note_id: int) -> dict | None:
+
+    # One note. None means that the note does not exist or belongs to a
+    # visit of another worker.
+
+    validate_user_id(actor_user_id)
+
+    if type(note_id) is not int:
+        raise InputValidationError("Note ID must be an integer")
+
+    if note_id <= 0:
+        raise InputValidationError("Note ID must be positive")
+
+    # Database operation
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_postgres_connection()
+        cursor = connection.cursor()
+
+        actor = get_active_user(cursor, actor_user_id)
+        owner_user_id = get_owner_filter(actor, None)
+
+        return select_visit_note(cursor, note_id, owner_user_id)
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+
+def get_client_notes(
+    actor_user_id: int,
+    client_id: int,
+    start_date: date | None = None,
+    end_date: date | None = None
+) -> list[dict]:
+
+    # The note history of a client, oldest first. A worker gets only the
+    # notes of their own visits, an admin the notes of every visit. Notes of
+    # archived clients are returned too, so history is kept. An unknown
+    # client has an empty history, as with the visits of a client.
+
+    validate_user_id(actor_user_id)
+
+    if type(client_id) is not int:
+        raise InputValidationError("Client ID must be an integer")
+
+    if client_id <= 0:
+        raise InputValidationError("Client ID must be positive")
+
+    # A datetime is also a date in Python, so type() is used to reject it.
+
+    if start_date is not None and type(start_date) is not date:
+        raise InputValidationError("Start date must be a date")
+
+    if end_date is not None and type(end_date) is not date:
+        raise InputValidationError("End date must be a date")
+
+    if start_date is not None and end_date is not None:
+
+        if start_date > end_date:
+            raise InputValidationError("Start date cannot be after end date")
+
+    # Database operation
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_postgres_connection()
+        cursor = connection.cursor()
+
+        actor = get_active_user(cursor, actor_user_id)
+        owner_user_id = get_owner_filter(actor, None)
+
+        return select_client_notes(
+            cursor,
+            client_id,
+            owner_user_id,
+            start_date,
+            end_date
+        )
 
     finally:
         if cursor is not None:
@@ -221,10 +362,10 @@ def update_visit_note(actor_user_id: int, note_id: int, content: str) -> bool:
     # A note can be corrected for a visit in any status.
 
     if type(note_id) is not int:
-        raise ValueError("Note ID must be an integer")
+        raise InputValidationError("Note ID must be an integer")
 
     if note_id <= 0:
-        raise ValueError("Note ID must be positive")
+        raise InputValidationError("Note ID must be positive")
 
     # Content validation
 
