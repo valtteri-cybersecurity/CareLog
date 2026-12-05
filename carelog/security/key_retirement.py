@@ -22,7 +22,10 @@ from carelog.security.key_lifecycle import KEY_STATE_DISABLED
 from carelog.security.key_registry import KeyEntry
 from carelog.security.key_registry import KeyRegistry
 from carelog.security.key_registry import check_key_entry
+from carelog.security.key_registry import APPROVED_ENVIRONMENTS
 from carelog.security.key_registry import check_key_registry
+from carelog.security.recovery_bundle import RecoveryBundle
+from carelog.security.recovery_checkpoint import check_identifier
 
 CATEGORY_ACCEPTED_RECORDS = "accepted-records"
 CATEGORY_HISTORY_VERSIONS = "history-versions"
@@ -56,6 +59,9 @@ REMEDIATION_ACTIONS = frozenset(
 )
 
 DESTRUCTION_BLOCKED_ERROR = "key destruction is blocked"
+BACKUPS_TYPE_ERROR = "bundles must be a list or a tuple"
+CATALOG_TYPE_ERROR = "catalog must be RetainedBackupCatalog"
+CATALOG_VALUE_ERROR = "invalid retained backup catalog"
 ACTION_VALUE_ERROR = "unsupported remediation action"
 EXPOSURE_TYPE_ERROR = "is_dek_exposed must be bool"
 
@@ -95,6 +101,87 @@ class ReferenceInventory:
     kek_id: str
     kek_version: int
     counts: tuple[ReferenceCount, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class RetainedBackupCatalog:
+    """The backups of one environment that are kept, from trusted input.
+
+    The catalog is the list that a count of retained backups is measured
+    against. An empty catalog is only a statement that no backup is kept if it
+    was given explicitly.
+    """
+
+    environment: str
+    backup_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.environment) is not str:
+            raise TypeError(CATALOG_TYPE_ERROR)
+        if self.environment not in APPROVED_ENVIRONMENTS:
+            raise ValueError(CATALOG_VALUE_ERROR)
+        if type(self.backup_ids) is not tuple:
+            raise TypeError(CATALOG_TYPE_ERROR)
+        seen = set()
+        for backup_id in self.backup_ids:
+            check_identifier(backup_id)
+            if backup_id in seen:
+                raise ValueError(CATALOG_VALUE_ERROR)
+            seen.add(backup_id)
+
+
+def count_retained_backup_references(
+    *,
+    registry: KeyRegistry,
+    entry: KeyEntry,
+    catalog: RetainedBackupCatalog,
+    bundles: list[RecoveryBundle] | tuple[RecoveryBundle, ...],
+) -> ReferenceCount:
+    """Count the stored values in retained backups that still need a key.
+
+    The result belongs in the counts of a ReferenceInventory, so that
+    require_destruction_allowed blocks the destruction of a key while a
+    retained backup can only be read with it. The count is complete only if
+    the bundles are exactly the backups of the catalog, each one once. A
+    missing, extra, repeated or foreign bundle, or a bundle of another
+    environment, makes the count unknown and so blocks destruction.
+    """
+    check_key_registry(registry)
+    check_key_entry(entry)
+    if type(catalog) is not RetainedBackupCatalog:
+        raise TypeError(CATALOG_TYPE_ERROR)
+    if type(bundles) is not list and type(bundles) is not tuple:
+        raise TypeError(BACKUPS_TYPE_ERROR)
+
+    unknown = ReferenceCount(
+        category=CATEGORY_RETAINED_BACKUPS, count=None, is_complete=False
+    )
+    if catalog.environment != registry.environment:
+        return unknown
+
+    total = 0
+    seen_ids = []
+    for bundle in bundles:
+        if type(bundle) is not RecoveryBundle:
+            return unknown
+        if bundle.source_environment != catalog.environment:
+            return unknown
+        if bundle.backup_id in seen_ids:
+            return unknown
+        if bundle.backup_id not in catalog.backup_ids:
+            return unknown
+        seen_ids.append(bundle.backup_id)
+        for version in bundle.records + bundle.history:
+            if _uses_entry(version.envelope.wrapped, entry):
+                total = total + 1
+
+    for backup_id in catalog.backup_ids:
+        if backup_id not in seen_ids:
+            return unknown
+
+    return ReferenceCount(
+        category=CATEGORY_RETAINED_BACKUPS, count=total, is_complete=True
+    )
 
 
 def find_destruction_blockers(
@@ -171,6 +258,15 @@ def _is_inventory_of(
     if type(inventory.kek_version) is not int:
         return False
     return inventory.kek_version == entry.kek_version
+
+
+def _uses_entry(wrapped: object, entry: KeyEntry) -> bool:
+    """Tell whether a wrapper refers to exactly this key version."""
+    if wrapped.provider_id != entry.provider_id:
+        return False
+    if wrapped.kek_id != entry.kek_id:
+        return False
+    return wrapped.kek_version == entry.kek_version
 
 
 def _find_inventory_blockers(counts: object) -> list[str]:
