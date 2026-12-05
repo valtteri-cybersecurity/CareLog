@@ -44,7 +44,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from carelog.security import aad
 from carelog.security import aead
+from carelog.security import dev_key_provider
 from carelog.security import errors
+from carelog.security import key_management
 from carelog.security.errors import EncryptedDataError
 
 
@@ -1341,6 +1343,11 @@ import secrets
 import struct
 import sys
 
+import collections.abc
+import dataclasses
+import hmac
+import typing
+
 import cryptography.exceptions
 import cryptography.hazmat.primitives.ciphers.aead
 
@@ -1378,6 +1385,8 @@ sys.addaudithook(record)
 import carelog.security.aad
 import carelog.security.aead
 import carelog.security.errors
+import carelog.security.key_management
+import carelog.security.dev_key_provider
 
 import_events = list(events)
 
@@ -1427,19 +1436,45 @@ def snapshot_module(module):
 def test_use_leaves_no_new_module_state():
     before_aead = snapshot_module(aead)
     before_aad = snapshot_module(aad)
+    before_key_management = snapshot_module(key_management)
+    before_dev_key_provider = snapshot_module(dev_key_provider)
 
     payload = aead.encrypt_bytes(KEY_A, PLAINTEXT_A, build_aad())
     aead.decrypt_bytes(KEY_A, payload, build_aad())
     assert is_rejected(KEY_B, payload, build_aad())
 
+    state_key = dev_key_provider.DevKey(
+        key_purpose=key_management.KEY_PURPOSE_BUSINESS_FIELD,
+        kek_id="state-kek",
+        kek_version=1,
+        key_bytes=KEY_A,
+    )
+    provider = dev_key_provider.DevKeyProvider(environment="test", keys=(state_key,))
+    generated = key_management.create_checked_data_key(
+        provider, key_purpose=key_management.KEY_PURPOSE_BUSINESS_FIELD
+    )
+    key_management.unwrap_checked_data_key(
+        provider,
+        generated.wrapped,
+        key_purpose=key_management.KEY_PURPOSE_BUSINESS_FIELD,
+    )
+
     assert snapshot_module(aead) == before_aead
     assert snapshot_module(aad) == before_aad
+    assert snapshot_module(key_management) == before_key_management
+    assert snapshot_module(dev_key_provider) == before_dev_key_provider
 
 
 @pytest.mark.parametrize(
     ("module", "expected_bytes_names"),
-    [(aead, ["PAYLOAD_MAGIC"]), (aad, ["AAD_MAGIC"]), (errors, [])],
-    ids=["aead", "aad", "errors"],
+    [
+        (aead, ["PAYLOAD_MAGIC"]),
+        (aad, ["AAD_MAGIC"]),
+        (errors, []),
+        (key_management, []),
+        (dev_key_provider, []),
+    ],
+    ids=["aead", "aad", "errors", "key-management", "dev-key-provider"],
 )
 def test_module_holds_no_key_material_or_cache(module, expected_bytes_names):
     bytes_names = []
