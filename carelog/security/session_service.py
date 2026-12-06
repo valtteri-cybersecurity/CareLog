@@ -19,31 +19,41 @@ A session is issued only with BOTH of these, made inside this process:
 
 - the PasswordAuthenticationResult of SEC-16 (it always has mfa_required=True),
 - an MfaEvidence for the same user and the same generation, with assurance
-  aal2 or higher.
+  aal2 or higher, made by the MFA service (carelog.security.mfa_service) after
+  it checked a TOTP code against a decrypted seed.
 
 A password result alone never gives a session, and a boolean from a caller or a
 client is never accepted as MFA proof: only an exact MfaEvidence is. Its
 constructor needs a key that is private to this module, so an object cannot be
-built from request data. That is the whole trust boundary: it separates data
-from trusted code in one process. It does NOT stop code that runs in the
-process and imports the private key. No MFA service exists yet, so there is
-no production code that makes an MfaEvidence; tests make synthetic evidence
-with the private key. The real MFA integration is a later phase.
+built from request data. That key only separates data from trusted code in one
+process. It does NOT stop code that runs in the process and imports the key, and
+the authenticity of the evidence does NOT rest on the object alone (SEC-25).
+The database re-checks the facts in the same transaction that issues the
+session (see below), so a copy of the object in another process or instance is
+worthless without a stored, unconsumed challenge, an active authenticator and an
+unused TOTP time step.
 
-An immutable Python object cannot prove that an authentication happened only
-once. In this phase every MfaEvidence is consumed in memory by the first
-issue_session call that gets past the type checks, also when it fails later. That prevents accidental
-reuse inside one flow. It is NOT durable replay protection: another process
-can still be given a copy that it builds. Durable single use needs a stored
-challenge or token state (for example the MFA challenge of SEC-24/25, or a new
-consumption table), and a schema change is not made here. It is an explicit
-open dependency. Until then the replay window is bounded by the evidence expiry,
-by the atomic checks below and by the session limit. The evidence may
-live at most MAX_EVIDENCE_LIFETIME. The password result of SEC-16 is a plain
-object too: evidence is bound to the user and the generation only, so the real
-MFA phase must also bind it to the credential or to a challenge that started
-from the password step. The session limit is a soft limit: two concurrent
-statements can both pass it, and so can two processes.
+Durable single use (SEC-25). The evidence is bound to a persistent challenge of
+the table mfa_challenges: the digest of an opaque token, the user, the credential
+id and version of the password step, the account generation, the purpose and
+issued_at. The transaction of issue_session does three conditional inserts and
+the session insert, and commits them together or not at all:
+
+1. the consumption marker of the challenge (unique per challenge: a challenge
+   gives at most one session, also for concurrent requests),
+2. the accepted TOTP time step of the active authenticator (unique per
+   authenticator and step, and the step must be higher than every earlier one),
+3. the session (insert_authenticated_session, see below).
+
+If any of them is refused, the transaction is rolled back and nothing remains:
+neither the consumption nor the step. A restored backup, a second instance or a
+retried request cannot get a second session from the same challenge. The age of
+the evidence counts from its issued_at, not from the remaining time: it may be
+at most MAX_EVIDENCE_LIFETIME old and its expiry may not be later than issued_at
+plus that time. Because the statements are conditional inserts guarded by unique
+constraints, there is no check-then-act chain. The in-memory consumption of the
+object stays as an extra guard against accidental reuse inside one flow. The
+session limit is a soft limit: two concurrent statements can both pass it.
 
 The checks of the database are in ONE statement (insert_authenticated_session):
 the account is active, the credential has the verified id and version, the
@@ -146,7 +156,9 @@ from carelog.config.errors import DatabaseConnectionError
 from carelog.database.repositories.advance_auth_generation import (
     advance_auth_generation,
 )
+from carelog.database.repositories.consume_mfa_challenge import consume_mfa_challenge
 from carelog.database.repositories.auth_statement import AuthStatementError
+from carelog.database.repositories.insert_active_totp_step import insert_active_totp_step
 from carelog.database.repositories.insert_authenticated_session import (
     insert_authenticated_session,
 )
@@ -162,6 +174,7 @@ from carelog.database.repositories.select_password_credential import (
 )
 from carelog.database.repositories.select_session_state import select_session_state
 from carelog.database.repositories.select_user import select_user
+from carelog.security.mfa_policy import CHALLENGE_PURPOSE_MFA_LOGIN
 from carelog.security.password_authentication import PasswordAuthenticationResult
 from carelog.security.session_policy import DEVELOPMENT_POLICY
 from carelog.security.session_policy import MAX_EVIDENCE_LIFETIME
@@ -171,6 +184,7 @@ from carelog.security.session_policy import get_assurance_rank
 from carelog.security.session_policy import read_clock
 from carelog.security.session_policy import system_clock
 from carelog.security.session_policy import to_database_time
+from carelog.security.totp import get_step_bounds
 from carelog.security.tokens import generate_token
 from carelog.security.tokens import hash_token
 
@@ -291,13 +305,19 @@ class SessionCommitUnknownError(SessionUnavailableError):
 
 
 class MfaEvidence:
-    """Proof that MFA was completed for one user and one generation.
+    """Proof that MFA was completed for one user, one generation and one challenge.
 
     Only trusted code of this process can make it (see the module text). It is
     consumed by the first issue_session call. Its fields cannot be assigned and
     it cannot be copied or pickled. Its one-shot marker is a plain list: code
-    that runs in the process and reaches into it can reset it (see the
-    module text on the trust boundary).
+    that runs in the process and reaches into it can reset it. The durable
+    protection is in the database transaction of issue_session, not in this
+    object (see the module text on the trust boundary).
+
+    It names the stored challenge (only the digest), the credential id and
+    version of the password step, the authenticator and its version, and the
+    TOTP time step that was accepted. issued_at is the time of the MFA check;
+    the age of the evidence counts from it.
     """
 
     __slots__ = (
@@ -305,6 +325,13 @@ class MfaEvidence:
         "_auth_generation",
         "_assurance_level",
         "_expires_at",
+        "_issued_at",
+        "_challenge_digest",
+        "_credential_id",
+        "_credential_version",
+        "_authenticator_id",
+        "_authenticator_version",
+        "_time_step",
         "_unused",
     )
 
@@ -315,6 +342,13 @@ class MfaEvidence:
         auth_generation: int,
         assurance_level: str,
         expires_at: datetime,
+        issued_at: datetime,
+        challenge_digest: bytes,
+        credential_id: int,
+        credential_version: int,
+        authenticator_id: int,
+        authenticator_version: int,
+        time_step: int,
     ) -> None:
         valid = True
         if key is not _EVIDENCE_KEY:
@@ -325,11 +359,25 @@ class MfaEvidence:
             valid = False
         elif get_assurance_rank(assurance_level) < 0:
             valid = False
-        elif type(expires_at) is not datetime:
+        elif not _is_aware_utc(expires_at):
             valid = False
-        elif expires_at.tzinfo is None:
+        elif not _is_aware_utc(issued_at):
             valid = False
-        elif expires_at.utcoffset() != timedelta(0):
+        elif type(challenge_digest) is not bytes:
+            valid = False
+        elif len(challenge_digest) != 32:
+            valid = False
+        elif not _is_positive_int(credential_id):
+            valid = False
+        elif not _is_positive_int(credential_version):
+            valid = False
+        elif not _is_positive_int(authenticator_id):
+            valid = False
+        elif not _is_positive_int(authenticator_version):
+            valid = False
+        elif type(time_step) is not int:
+            valid = False
+        elif time_step < 0:
             valid = False
 
         # Raise here, outside of any except block.
@@ -340,6 +388,13 @@ class MfaEvidence:
         object.__setattr__(self, "_auth_generation", auth_generation)
         object.__setattr__(self, "_assurance_level", assurance_level)
         object.__setattr__(self, "_expires_at", expires_at)
+        object.__setattr__(self, "_issued_at", issued_at)
+        object.__setattr__(self, "_challenge_digest", challenge_digest)
+        object.__setattr__(self, "_credential_id", credential_id)
+        object.__setattr__(self, "_credential_version", credential_version)
+        object.__setattr__(self, "_authenticator_id", authenticator_id)
+        object.__setattr__(self, "_authenticator_version", authenticator_version)
+        object.__setattr__(self, "_time_step", time_step)
         # One marker that consume removes. list.pop is atomic.
         object.__setattr__(self, "_unused", [True])
 
@@ -371,6 +426,34 @@ class MfaEvidence:
     def expires_at(self) -> datetime:
         return self._expires_at
 
+    @property
+    def issued_at(self) -> datetime:
+        return self._issued_at
+
+    @property
+    def challenge_digest(self) -> bytes:
+        return self._challenge_digest
+
+    @property
+    def credential_id(self) -> int:
+        return self._credential_id
+
+    @property
+    def credential_version(self) -> int:
+        return self._credential_version
+
+    @property
+    def authenticator_id(self) -> int:
+        return self._authenticator_id
+
+    @property
+    def authenticator_version(self) -> int:
+        return self._authenticator_version
+
+    @property
+    def time_step(self) -> int:
+        return self._time_step
+
     def consume(self) -> bool:
         """Return True the first time and False every later time."""
         try:
@@ -378,6 +461,55 @@ class MfaEvidence:
         except IndexError:
             return False
         return True
+
+
+def build_mfa_evidence(
+    *,
+    user_id: int,
+    auth_generation: int,
+    assurance_level: str,
+    expires_at: datetime,
+    issued_at: datetime,
+    challenge_digest: bytes,
+    credential_id: int,
+    credential_version: int,
+    authenticator_id: int,
+    authenticator_version: int,
+    time_step: int,
+) -> MfaEvidence:
+    """Make an MfaEvidence. Only the MFA service of this process calls this.
+
+    The function is not a protection by itself (see the module text): the
+    database transaction of issue_session checks every fact again.
+    """
+    return MfaEvidence(
+        _EVIDENCE_KEY,
+        user_id,
+        auth_generation,
+        assurance_level,
+        expires_at,
+        issued_at,
+        challenge_digest,
+        credential_id,
+        credential_version,
+        authenticator_id,
+        authenticator_version,
+        time_step,
+    )
+
+
+def _is_aware_utc(value: object) -> bool:
+    if type(value) is not datetime:
+        return False
+    if value.tzinfo is None:
+        return False
+    return value.utcoffset() == timedelta(0)
+
+
+def _is_positive_int(value: object) -> bool:
+    if type(value) is not int:
+        return False
+    return value >= 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,6 +525,10 @@ class SessionDescriptor:
     auth_generation: int
     assurance_level: str
     expires_at: datetime
+    # When the session was issued. The step-up check of the MFA lifecycle
+    # (fresh authentication) uses it. None only for a descriptor that a test
+    # builds by hand.
+    issued_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,6 +638,20 @@ def issue_session(
     if evidence.expires_at > now + MAX_EVIDENCE_LIFETIME:
         # Evidence with a long life is refused, so a copy cannot be kept.
         return SessionIssueOutcome(REASON_INVALID_EVIDENCE, None)
+    # The age counts from issued_at, not from the remaining time: evidence
+    # from the future, older than the limit, or with an expiry later than its
+    # own issue time plus the limit is refused.
+    if evidence.issued_at > now:
+        return SessionIssueOutcome(REASON_INVALID_EVIDENCE, None)
+    if now - evidence.issued_at >= MAX_EVIDENCE_LIFETIME:
+        return SessionIssueOutcome(REASON_INVALID_EVIDENCE, None)
+    if evidence.expires_at > evidence.issued_at + MAX_EVIDENCE_LIFETIME:
+        return SessionIssueOutcome(REASON_INVALID_EVIDENCE, None)
+    # The password step and the second factor must belong together.
+    if evidence.credential_id != result.credential_id:
+        return SessionIssueOutcome(REASON_STALE_STATE, None)
+    if evidence.credential_version != result.credential_version:
+        return SessionIssueOutcome(REASON_STALE_STATE, None)
     if get_assurance_rank(evidence.assurance_level) < get_assurance_rank(
         policy.minimum_issue_assurance
     ):
@@ -516,7 +666,38 @@ def issue_session(
     assurance_level = evidence.assurance_level
     context = {"token": None}
 
+    lowest_step, highest_step = get_step_bounds(now)
+
     def work(cursor: object) -> tuple:
+        # The challenge, the TOTP step and the session are decided in ONE
+        # transaction. A refusal of any step rolls back all of them, so a
+        # refused attempt neither consumes the challenge nor uses the step.
+        consumed = consume_mfa_challenge(
+            cursor,
+            evidence.challenge_digest,
+            CHALLENGE_PURPOSE_MFA_LOGIN,
+            result.user_id,
+            result.credential_id,
+            result.credential_version,
+            result.auth_generation,
+            to_database_time(now),
+            int(MAX_EVIDENCE_LIFETIME.total_seconds()),
+        )
+        if consumed is None:
+            return (("refused", _diagnose_evidence_refusal(cursor, result)), False)
+
+        recorded = insert_active_totp_step(
+            cursor,
+            evidence.authenticator_id,
+            evidence.authenticator_version,
+            result.user_id,
+            evidence.time_step,
+            lowest_step,
+            highest_step,
+        )
+        if recorded is None:
+            return (("refused", _diagnose_evidence_refusal(cursor, result)), False)
+
         # A new token for every attempt. Only the digest goes to the database.
         token = generate_token()
         digest = hash_token(token, purpose="session")
@@ -558,6 +739,7 @@ def issue_session(
         auth_generation=result.auth_generation,
         assurance_level=assurance_level,
         expires_at=expires_at,
+        issued_at=now,
     )
     issued = IssuedSession(token=context["token"], descriptor=descriptor)
     return SessionIssueOutcome(REASON_ISSUED, issued)
@@ -599,6 +781,7 @@ def validate_session(
         auth_generation=state["auth_generation"],
         assurance_level=state["assurance_level"],
         expires_at=expires_at,
+        issued_at=_to_utc(state["created_at"]),
     )
     return SessionValidationOutcome(REASON_VALID, descriptor)
 
@@ -815,6 +998,22 @@ def _diagnose_refusal(cursor: object, result: PasswordAuthenticationResult) -> s
     # Everything matches, so the session limit was reached (or something
     # changed meanwhile).
     return REASON_NOT_ISSUED
+
+
+def _diagnose_evidence_refusal(cursor: object, result: PasswordAuthenticationResult) -> str:
+    """Return the internal reason why the challenge or the step was refused.
+
+    An inactive account or a changed credential or generation keeps its own
+    internal reason. Every other cause (unknown, consumed, expired or foreign
+    challenge, replayed step, revoked authenticator) is invalid evidence. The
+    reason is internal and never goes to a client.
+    """
+    reason = _diagnose_refusal(cursor, result)
+    if reason == REASON_INACTIVE_ACCOUNT:
+        return reason
+    if reason == REASON_STALE_STATE:
+        return reason
+    return REASON_INVALID_EVIDENCE
 
 
 def _is_safe_generation(value: object) -> bool:

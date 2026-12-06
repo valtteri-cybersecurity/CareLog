@@ -11,10 +11,11 @@ Concurrency is made deterministic: a change is committed by a separate
 connection right before the statement of the service runs (the statement is
 wrapped), or the invariants are checked after all threads have finished.
 
-Known limitation (explicit open dependency): an MfaEvidence is consumed in
-memory only. A second MfaEvidence with the same key, user and generation can
-issue another session. Durable single use needs a stored MFA challenge or a
-consumption table (see the module text of carelog.security.session_service).
+Single use is durable (SEC-25): the transaction of issue_session consumes a
+stored challenge and records the accepted TOTP time step before the session
+row is written, so a second MfaEvidence for the same challenge or the same
+step cannot issue another session. The helpers below seed an authenticator and
+a challenge with the owner connection.
 """
 
 import threading
@@ -59,6 +60,7 @@ from carelog.security.session_policy import SessionPolicy
 from carelog.security.session_policy import to_database_time
 from carelog.security.tokens import generate_token
 from carelog.security.tokens import hash_token
+from carelog.security.totp import get_time_step
 from carelog.services.users import deactivate_user
 from carelog.services.users import update_user
 from tests.postgres_helpers import assert_postgres_error
@@ -209,9 +211,122 @@ def env(migrated_cursor, app_database, runtime_roles, connect_to_test_postgres):
 # HELPERS
 
 
-def make_evidence(clock, user_id, generation, level=ASSURANCE_AAL2, expires_in=timedelta(minutes=5)):
-    return service.MfaEvidence(
-        service._EVIDENCE_KEY, user_id, generation, level, clock.now + expires_in
+def seed_authenticator(cursor, clock, user_id, revoke_others=True):
+    # An active authenticator. By default older active authenticators of the
+    # user are revoked first, so exactly one stays active. The race tests keep
+    # them (revoke_others=False), so every parallel issuer has its own active
+    # authenticator and really reaches the session insert. The envelope
+    # columns hold placeholder bytes: the session service never opens a seed.
+    if revoke_others:
+        cursor.execute(
+            "SELECT id FROM mfa_authenticators AS a WHERE a.user_id = %s "
+            "AND NOT EXISTS (SELECT 1 FROM mfa_authenticator_revocations AS r "
+            "WHERE r.authenticator_id = a.id)",
+            (user_id,),
+        )
+        for row in cursor.fetchall():
+            cursor.execute(
+                "INSERT INTO mfa_authenticator_revocations (authenticator_id) VALUES (%s)",
+                (row[0],),
+            )
+    created_at = to_database_time(clock.now)
+    cursor.execute(
+        "INSERT INTO mfa_authenticators (user_id, kind, aad_version, dek_id, "
+        "provider_id, kek_id, kek_version, wrapped_key, payload, created_at, "
+        "enrollment_expires_at) VALUES (%s, 'totp', 1, %s, 'test', 'test', 1, "
+        "%s, %s, %s, %s) RETURNING id, version",
+        (
+            user_id,
+            b"\x02" * 16,
+            b"\x03" * 8,
+            b"\x04" * 8,
+            created_at,
+            created_at + timedelta(days=1),
+        ),
+    )
+    authenticator_id, version = cursor.fetchone()
+    cursor.execute(
+        "INSERT INTO mfa_authenticator_activations (authenticator_id, user_id, "
+        "sequence) SELECT %s, %s, COALESCE(MAX(sequence), 0) + 1 "
+        "FROM mfa_authenticator_activations WHERE user_id = %s",
+        (authenticator_id, user_id, user_id),
+    )
+    return authenticator_id, version
+
+
+def seed_challenge(cursor, clock, result, digest=None, issued_at=None):
+    # A stored challenge for the result of the password step
+    if digest is None:
+        digest = hash_token(generate_token(), purpose="mfa-challenge")
+    if issued_at is None:
+        issued_at = clock.now
+    cursor.execute(
+        "INSERT INTO mfa_challenges (user_id, purpose, challenge_digest, "
+        "credential_id, credential_version, auth_generation, issued_at, "
+        "expires_at) VALUES (%s, 'mfa-login', %s, %s, %s, %s, %s, %s)",
+        (
+            result.user_id,
+            digest,
+            result.credential_id,
+            result.credential_version,
+            result.auth_generation,
+            to_database_time(issued_at),
+            to_database_time(issued_at + timedelta(minutes=5)),
+        ),
+    )
+    return digest
+
+
+def make_evidence(
+    clock,
+    user_id,
+    generation,
+    level=ASSURANCE_AAL2,
+    expires_in=timedelta(minutes=5),
+    **changes,
+):
+    # Evidence that is not backed by database rows. It is used by the tests
+    # that are refused before any database work. Values can be replaced.
+    values = {
+        "issued_at": clock.now,
+        "challenge_digest": b"\x01" * 32,
+        "credential_id": 10,
+        "credential_version": 1,
+        "authenticator_id": 5,
+        "authenticator_version": 1,
+        "time_step": get_time_step(clock.now),
+    }
+    for name in changes:
+        values[name] = changes[name]
+    return service.build_mfa_evidence(
+        user_id=user_id,
+        auth_generation=generation,
+        assurance_level=level,
+        expires_at=clock.now + expires_in,
+        **values,
+    )
+
+
+def make_backed_evidence(
+    env, clock, result, authenticator=None, digest=None, revoke_others=True, **changes
+):
+    # Evidence for the result, backed by a stored challenge and an active
+    # authenticator. A new authenticator is made unless one is given.
+    if authenticator is None:
+        authenticator = seed_authenticator(
+            env.cursor, clock, result.user_id, revoke_others
+        )
+    digest = seed_challenge(env.cursor, clock, result, digest)
+    return make_evidence(
+        clock,
+        result.user_id,
+        result.auth_generation,
+        challenge_digest=digest,
+        credential_id=result.credential_id,
+        credential_version=result.credential_version,
+        authenticator_id=authenticator[0],
+        authenticator_version=authenticator[1],
+        **changes,
     )
 
 
@@ -275,7 +390,7 @@ def result_for(cursor, user_id):
 
 
 def issue(env, result, clock, policy=POLICY, connect=None):
-    evidence = make_evidence(clock, result.user_id, result.auth_generation)
+    evidence = make_backed_evidence(env, clock, result)
     if connect is None:
         connect = env.connect_as_auth
     return service.issue_session(result, evidence, connect, policy, clock)
@@ -600,8 +715,14 @@ def test_concurrent_issue_and_revoke_all_leaves_no_valid_session(env, clock):
     result = result_for(env.cursor, user_id)
 
     def make_issuer():
+        # The rows of the evidence are seeded here, in the main thread. The
+        # worker only calls the service.
+        evidence = make_backed_evidence(env, clock, result, revoke_others=False)
+
         def issuer():
-            return issue(env, result, clock, WIDE_POLICY)
+            return service.issue_session(
+                result, evidence, env.connect_as_auth, WIDE_POLICY, clock
+            )
 
         return issuer
 
@@ -636,8 +757,14 @@ def test_concurrent_issue_and_generation_bump_stops_every_older_session(env, clo
     result = result_for(env.cursor, user_id)
 
     def make_issuer():
+        # The rows of the evidence are seeded here, in the main thread. The
+        # worker only calls the service.
+        evidence = make_backed_evidence(env, clock, result, revoke_others=False)
+
         def issuer():
-            return issue(env, result, clock, WIDE_POLICY)
+            return service.issue_session(
+                result, evidence, env.connect_as_auth, WIDE_POLICY, clock
+            )
 
         return issuer
 
@@ -710,7 +837,7 @@ def test_every_non_mfa_evidence_is_refused_without_connection_or_row(env, clock,
 def test_evidence_stays_used_after_a_failed_first_attempt(env, clock):
     user_id = seed_user_with_credential(env.cursor, EMAIL)
     result = result_for(env.cursor, user_id)
-    evidence = make_evidence(clock, user_id, 1)
+    evidence = make_backed_evidence(env, clock, result)
 
     with pytest.raises(service.SessionUnavailableError) as error:
         service.issue_session(result, evidence, broken_auth_connect(env), POLICY, clock)
@@ -725,22 +852,63 @@ def test_evidence_stays_used_after_a_failed_first_attempt(env, clock):
     assert session_count(env.cursor, user_id) == 0
 
 
-def test_evidence_replay_protection_is_in_memory_only(env, clock):
-    """Documents the open dependency: no durable single use exists yet.
-
-    A second MfaEvidence built with the same private key for the same user and
-    generation is accepted by the database path. Durable single use needs a
-    stored challenge or consumption table (SEC-24/25), which is not built here.
-    """
+def test_challenge_gives_at_most_one_session_across_evidence_objects(env, clock):
     user_id = seed_user_with_credential(env.cursor, EMAIL)
     result = result_for(env.cursor, user_id)
+    authenticator = seed_authenticator(env.cursor, clock, user_id)
+    digest = seed_challenge(env.cursor, clock, result)
 
-    first = issue(env, result, clock)
-    second = issue(env, result, clock)
+    outcomes = []
+    for step_offset in (0, 1):
+        evidence = make_backed_evidence_for_challenge(
+            env, clock, result, authenticator, digest, step_offset
+        )
+        outcomes.append(service.issue_session(result, evidence, env.connect_as_auth, POLICY, clock))
+
+    assert outcomes[0].reason == service.REASON_ISSUED
+    assert outcomes[1].reason == service.REASON_INVALID_EVIDENCE
+    assert session_count(env.cursor, user_id) == 1
+
+
+def test_time_step_cannot_be_used_twice_with_different_challenges(env, clock):
+    user_id = seed_user_with_credential(env.cursor, EMAIL)
+    result = result_for(env.cursor, user_id)
+    authenticator = seed_authenticator(env.cursor, clock, user_id)
+
+    first = service.issue_session(
+        result,
+        make_backed_evidence(env, clock, result, authenticator),
+        env.connect_as_auth,
+        POLICY,
+        clock,
+    )
+    second = service.issue_session(
+        result,
+        make_backed_evidence(env, clock, result, authenticator),
+        env.connect_as_auth,
+        POLICY,
+        clock,
+    )
 
     assert first.reason == service.REASON_ISSUED
-    assert second.reason == service.REASON_ISSUED
-    assert session_count(env.cursor, user_id) == 2
+    assert second.reason == service.REASON_INVALID_EVIDENCE
+    assert session_count(env.cursor, user_id) == 1
+
+
+def make_backed_evidence_for_challenge(env, clock, result, authenticator, digest, step_offset):
+    # A new evidence object for an existing challenge. The step differs, so
+    # only the single use of the challenge can refuse it.
+    return make_evidence(
+        clock,
+        result.user_id,
+        result.auth_generation,
+        challenge_digest=digest,
+        credential_id=result.credential_id,
+        credential_version=result.credential_version,
+        authenticator_id=authenticator[0],
+        authenticator_version=authenticator[1],
+        time_step=get_time_step(clock.now) + step_offset,
+    )
 
 
 def test_end_to_end_password_then_mfa_issues_and_validates(env, clock):

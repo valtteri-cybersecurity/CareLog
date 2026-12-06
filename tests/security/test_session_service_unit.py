@@ -32,6 +32,7 @@ from carelog.security.session_policy import DEVELOPMENT_POLICY
 from carelog.security.session_policy import MAX_EVIDENCE_LIFETIME
 from carelog.security.session_policy import SessionPolicy
 from carelog.security.session_policy import to_database_time
+from carelog.security.totp import get_step_bounds
 from carelog.security.tokens import generate_token
 from carelog.security.tokens import hash_token
 
@@ -186,10 +187,48 @@ def make_result(user_id=1, generation=1, credential_id=10, version=1):
     )
 
 
-def make_evidence(clock, user_id=1, generation=1, level=ASSURANCE_AAL2, expires_in=timedelta(minutes=5)):
-    return service.MfaEvidence(
-        service._EVIDENCE_KEY, user_id, generation, level, clock.now + expires_in
+def evidence_values(clock, **changes):
+    # The values after the key, in the order of the MfaEvidence constructor.
+    values = {
+        "user_id": 1,
+        "auth_generation": 1,
+        "assurance_level": ASSURANCE_AAL2,
+        "expires_at": clock.now + timedelta(minutes=5),
+        "issued_at": clock.now,
+        "challenge_digest": b"\x01" * 32,
+        "credential_id": 10,
+        "credential_version": 1,
+        "authenticator_id": 5,
+        "authenticator_version": 1,
+        "time_step": get_step_bounds(clock.now)[1],
+    }
+    for name in changes:
+        values[name] = changes[name]
+    return (
+        values["user_id"],
+        values["auth_generation"],
+        values["assurance_level"],
+        values["expires_at"],
+        values["issued_at"],
+        values["challenge_digest"],
+        values["credential_id"],
+        values["credential_version"],
+        values["authenticator_id"],
+        values["authenticator_version"],
+        values["time_step"],
     )
+
+
+def make_evidence(clock, user_id=1, generation=1, level=ASSURANCE_AAL2, expires_in=timedelta(minutes=5), **changes):
+    values = evidence_values(
+        clock,
+        user_id=user_id,
+        auth_generation=generation,
+        assurance_level=level,
+        expires_at=clock.now + expires_in,
+        **changes,
+    )
+    return service.MfaEvidence(service._EVIDENCE_KEY, *values)
 
 
 def make_state(clock, **changes):
@@ -213,6 +252,17 @@ def make_state(clock, **changes):
 def install_insert(monkeypatch, items):
     insert = FakeInsert(items)
     monkeypatch.setattr(service, "insert_authenticated_session", insert)
+    # The durable steps of the transaction succeed here. Their own tests are
+    # in tests/test_session_service.py, against a real database.
+
+    def consume(cursor, *arguments):
+        return {"id": 1}
+
+    def record_step(cursor, *arguments):
+        return 1
+
+    monkeypatch.setattr(service, "consume_mfa_challenge", consume)
+    monkeypatch.setattr(service, "insert_active_totp_step", record_step)
     return insert
 
 
@@ -578,7 +628,7 @@ def test_evidence_cannot_be_built_without_the_private_key():
     clock = FakeClock(BASE_TIME)
     for wrong_key in (None, object(), "key"):
         with pytest.raises(ValueError) as error:
-            service.MfaEvidence(wrong_key, 1, 1, ASSURANCE_AAL2, clock.now)
+            service.MfaEvidence(wrong_key, *evidence_values(clock))
         assert str(error.value) == service.EVIDENCE_ERROR
 
 
@@ -586,16 +636,18 @@ def test_evidence_rejects_wrong_types_and_naive_or_offset_expiry():
     clock = FakeClock(BASE_TIME)
     key = service._EVIDENCE_KEY
     with pytest.raises(ValueError):
-        service.MfaEvidence(key, "1", 1, ASSURANCE_AAL2, clock.now)
+        service.MfaEvidence(key, *evidence_values(clock, user_id="1"))
     with pytest.raises(ValueError):
-        service.MfaEvidence(key, 1, True, ASSURANCE_AAL2, clock.now)
+        service.MfaEvidence(key, *evidence_values(clock, auth_generation=True))
     with pytest.raises(ValueError):
-        service.MfaEvidence(key, 1, 1, "aal0", clock.now)
+        service.MfaEvidence(key, *evidence_values(clock, assurance_level="aal0"))
     with pytest.raises(ValueError):
-        service.MfaEvidence(key, 1, 1, ASSURANCE_AAL2, datetime(2026, 12, 6, 12, 0, 0))
+        service.MfaEvidence(key, *evidence_values(clock, expires_at=datetime(2026, 12, 6, 12, 0, 0)))
     with pytest.raises(ValueError):
         offset = timezone(timedelta(hours=2))
-        service.MfaEvidence(key, 1, 1, ASSURANCE_AAL2, datetime(2026, 12, 6, 12, 0, 0, tzinfo=offset))
+        service.MfaEvidence(
+            key, *evidence_values(clock, expires_at=datetime(2026, 12, 6, 12, 0, 0, tzinfo=offset))
+        )
 
 
 def test_evidence_attributes_cannot_be_changed():
@@ -625,7 +677,9 @@ def test_evidence_cannot_be_copied_or_pickled():
 
 def test_evidence_repr_is_fixed_and_shows_no_identifier():
     clock = FakeClock(BASE_TIME)
-    evidence = service.MfaEvidence(service._EVIDENCE_KEY, 424242, 3, ASSURANCE_AAL2, clock.now)
+    evidence = service.MfaEvidence(
+        service._EVIDENCE_KEY, *evidence_values(clock, user_id=424242, auth_generation=3)
+    )
 
     assert repr(evidence) == "MfaEvidence()"
     assert "424242" not in repr(evidence)
