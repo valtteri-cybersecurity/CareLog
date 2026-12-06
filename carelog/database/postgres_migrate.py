@@ -20,11 +20,14 @@ from carelog.database.postgres_migrations import (
     v014_user_tracking,
     v015_note_history_clock,
     v016_user_without_password,
+    v017_authentication,
 )
+from carelog.database.postgres_migrations.v017_authentication import AUTH_TABLES
 
 
 # Migrations in order: version, created table (None if the migration
-# changes existing tables), upgrade function.
+# changes existing tables, or a tuple of names if it creates several
+# tables), upgrade function.
 MIGRATIONS = [
     (1, "users", v001_users.upgrade),
     (2, "clients", v002_clients.upgrade),
@@ -42,6 +45,7 @@ MIGRATIONS = [
     (14, None, v014_user_tracking.upgrade),
     (15, None, v015_note_history_clock.upgrade),
     (16, None, v016_user_without_password.upgrade),
+    (17, AUTH_TABLES, v017_authentication.upgrade),
 ]
 
 
@@ -136,6 +140,58 @@ EXPECTED_COLUMNS = {
         ("edited_at", "timestamp without time zone", "NO", UTC_NOW),
         ("edited_by_user_id", "integer", "YES", None),
     ],
+    # The tables of migration v017. Keep these consistent with
+    # v017_authentication.py.
+    "account_auth_state": [
+        ("id", "integer", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("auth_generation", "bigint", "NO", "1"),
+        ("created_at", "timestamp without time zone", "NO", UTC_NOW),
+        ("updated_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "password_credentials": [
+        ("id", "integer", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("verifier", "character varying(512)", "NO", None),
+        ("verifier_format", "character varying(20)", "NO", None),
+        ("version", "integer", "NO", "1"),
+        ("created_at", "timestamp without time zone", "NO", UTC_NOW),
+        ("changed_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "external_identities": [
+        ("id", "integer", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("issuer", "character varying(255)", "NO", None),
+        ("subject", "character varying(255)", "NO", None),
+        ("state", "character varying(20)", "NO", "'linked'::character varying"),
+        ("verified_at", "timestamp without time zone", "NO", None),
+        ("version", "integer", "NO", "1"),
+        ("created_at", "timestamp without time zone", "NO", UTC_NOW),
+        ("updated_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "sessions": [
+        ("id", "bigint", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("token_digest", "bytea", "NO", None),
+        ("auth_generation", "bigint", "NO", None),
+        ("assurance_level", "character varying(10)", "NO", None),
+        ("created_at", "timestamp without time zone", "NO", UTC_NOW),
+        ("expires_at", "timestamp without time zone", "NO", None),
+        ("revoked_at", "timestamp without time zone", "YES", None),
+    ],
+    "one_time_tokens": [
+        ("id", "bigint", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("purpose", "character varying(30)", "NO", None),
+        ("token_digest", "bytea", "NO", None),
+        ("issued_at", "timestamp without time zone", "NO", UTC_NOW),
+        ("expires_at", "timestamp without time zone", "NO", None),
+        ("consumed_at", "timestamp without time zone", "YES", None),
+    ],
+    "admin_guard": [
+        ("id", "integer", "NO", None),
+        ("guard_version", "bigint", "NO", "1"),
+    ],
 }
 
 
@@ -204,6 +260,13 @@ EXPECTED_V016_NULLABLE_COLUMNS = {
 }
 
 
+# Existing columns that migration v017 drops. The password hashes move to
+# password_credentials. Keep this consistent with v017_authentication.py.
+EXPECTED_V017_DROPPED_COLUMNS = {
+    "users": ["password_hash"],
+}
+
+
 # Indexes other than the primary key: version that creates the index,
 # index name, unique, and its key columns as PostgreSQL shows them.
 # The users index compares emails without letter case.
@@ -230,6 +293,26 @@ EXPECTED_INDEXES = {
     ],
     "visit_note_history": [
         (13, "idx_visit_note_history_note_id", False, ["note_id"]),
+    ],
+    "account_auth_state": [
+        (17, "uq_account_auth_state_user_id", True, ["user_id"]),
+    ],
+    "password_credentials": [
+        (17, "uq_password_credentials_user_id", True, ["user_id"]),
+    ],
+    "external_identities": [
+        (17, "idx_external_identities_user_id", False, ["user_id"]),
+        (17, "uq_external_identities_issuer_subject", True, ["issuer", "subject"]),
+    ],
+    "sessions": [
+        (17, "idx_sessions_expires_at", False, ["expires_at"]),
+        (17, "idx_sessions_user_id", False, ["user_id"]),
+        (17, "uq_sessions_token_digest", True, ["token_digest"]),
+    ],
+    "one_time_tokens": [
+        (17, "idx_one_time_tokens_expires_at", False, ["expires_at"]),
+        (17, "idx_one_time_tokens_user_id", False, ["user_id"]),
+        (17, "uq_one_time_tokens_token_digest", True, ["token_digest"]),
     ],
 }
 
@@ -278,6 +361,21 @@ EXPECTED_FOREIGN_KEYS = {
     "visit_note_history": [
         (13, "edited_by_user_id") + USER_REFERENCE,
         (13, "note_id", "visit_notes", "id", "RESTRICT", "RESTRICT"),
+    ],
+    "account_auth_state": [
+        (17, "user_id") + USER_REFERENCE,
+    ],
+    "password_credentials": [
+        (17, "user_id") + USER_REFERENCE,
+    ],
+    "external_identities": [
+        (17, "user_id") + USER_REFERENCE,
+    ],
+    "sessions": [
+        (17, "user_id") + USER_REFERENCE,
+    ],
+    "one_time_tokens": [
+        (17, "user_id") + USER_REFERENCE,
     ],
 }
 
@@ -361,6 +459,57 @@ EXPECTED_CHECKS = {
     11: {
         ("visit_trip_legs", "chk_trip_legs_position"): "position > 0",
         ("visit_trip_legs", "chk_trip_legs_distance"): "distance_km >= 0",
+    },
+    17: {
+        (
+            "account_auth_state",
+            "chk_account_auth_state_generation",
+        ): "auth_generation >= 1",
+        (
+            "password_credentials",
+            "chk_password_credentials_verifier",
+        ): "char_length(verifier) > 0",
+        (
+            "password_credentials",
+            "chk_password_credentials_format",
+        ): "verifier_format = ANY (ARRAY['legacy', 'argon2id'])",
+        ("password_credentials", "chk_password_credentials_version"): "version >= 1",
+        (
+            "external_identities",
+            "chk_external_identities_issuer",
+        ): "left(issuer, 8) = 'https://'",
+        (
+            "external_identities",
+            "chk_external_identities_subject",
+        ): "char_length(subject) > 0",
+        (
+            "external_identities",
+            "chk_external_identities_state",
+        ): "state = ANY (ARRAY['linked', 'disabled'])",
+        ("external_identities", "chk_external_identities_version"): "version >= 1",
+        ("sessions", "chk_sessions_token_digest"): "octet_length(token_digest) = 32",
+        ("sessions", "chk_sessions_generation"): "auth_generation >= 1",
+        (
+            "sessions",
+            "chk_sessions_assurance",
+        ): "assurance_level = ANY (ARRAY['aal1', 'aal2', 'aal3'])",
+        ("sessions", "chk_sessions_expiry"): "expires_at > created_at",
+        ("sessions", "chk_sessions_revoked"): "revoked_at >= created_at",
+        (
+            "one_time_tokens",
+            "chk_one_time_tokens_purpose",
+        ): "purpose = ANY (ARRAY['activation', 'password-reset'])",
+        (
+            "one_time_tokens",
+            "chk_one_time_tokens_token_digest",
+        ): "octet_length(token_digest) = 32",
+        ("one_time_tokens", "chk_one_time_tokens_expiry"): "expires_at > issued_at",
+        (
+            "one_time_tokens",
+            "chk_one_time_tokens_consumed",
+        ): "consumed_at >= issued_at",
+        ("admin_guard", "chk_admin_guard_single_row"): "id = 1",
+        ("admin_guard", "chk_admin_guard_version"): "guard_version >= 1",
     },
 }
 
@@ -528,6 +677,16 @@ def _validate_table_columns(cursor, table, applied_versions):
             changed_columns.append((name, column_type, nullable, default))
 
         expected_columns = changed_columns
+
+    # Existing columns that v017 drops
+    if 17 in applied_versions and table in EXPECTED_V017_DROPPED_COLUMNS:
+        remaining_columns = []
+
+        for column in expected_columns:
+            if column[0] not in EXPECTED_V017_DROPPED_COLUMNS[table]:
+                remaining_columns.append(column)
+
+        expected_columns = remaining_columns
 
     if columns != expected_columns:
         raise RuntimeError(f"Invalid columns in table: {table}")
@@ -842,10 +1001,30 @@ def validate_business_constraints(cursor, applied_versions):
         raise RuntimeError(f"Missing CHECK constraints: {missing}")
 
 
+def get_migration_tables(table):
+    # The table entry of a migration is None, one table name or a tuple of
+    # table names. This returns the names as a list.
+    if table is None:
+        return []
+
+    if isinstance(table, str):
+        return [table]
+
+    tables = []
+
+    for name in table:
+        tables.append(name)
+
+    return tables
+
+
 def validate_schema(cursor, applied_versions):
     for version, table, upgrade in MIGRATIONS:
-        if table is not None and version in applied_versions:
-            validate_table(cursor, table, applied_versions)
+        if version not in applied_versions:
+            continue
+
+        for table_name in get_migration_tables(table):
+            validate_table(cursor, table_name, applied_versions)
 
     if 13 in applied_versions:
         validate_note_history_function(cursor)
@@ -907,19 +1086,18 @@ def apply_migrations(connection):
         # PostgreSQL rolls back a failed migration completely, so a table
         # can exist without its version only if it was created by hand.
         for version, table, upgrade in MIGRATIONS:
-            if table is None:
-                continue
+            for table_name in get_migration_tables(table):
+                if table_exists(cursor, table_name):
+                    if version not in applied_versions:
+                        raise RuntimeError(
+                            f"Table {table_name} exists without migration history"
+                        )
 
-            if table_exists(cursor, table):
-                if version not in applied_versions:
+                elif version in applied_versions:
                     raise RuntimeError(
-                        f"Table {table} exists without migration history"
+                        f"Migration {version} is recorded but table "
+                        f"{table_name} is missing"
                     )
-
-            elif version in applied_versions:
-                raise RuntimeError(
-                    f"Migration {version} is recorded but table {table} is missing"
-                )
 
         # Check that the existing tables match the recorded history
         # before anything is changed.

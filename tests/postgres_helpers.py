@@ -39,11 +39,11 @@ def assert_postgres_error(cursor, error_class, sql, values=()):
 
 
 def insert_user(cursor, email="test.user@example.com", role="worker", is_active=True):
-    # A test user of a temporary test database. The hash is not a real
-    # password hash.
+    # A test user of a temporary test database. Users have no password
+    # hash since v017: the password verifier lives in password_credentials.
     cursor.execute(
-        "INSERT INTO users (email, display_name, password_hash, role, is_active) "
-        "VALUES (%s, 'Test User', 'test-only-hash', %s, %s) RETURNING id",
+        "INSERT INTO users (email, display_name, role, is_active) "
+        "VALUES (%s, 'Test User', %s, %s) RETURNING id",
         (email, role, is_active),
     )
     return cursor.fetchone()[0]

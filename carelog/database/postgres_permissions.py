@@ -24,12 +24,13 @@ APP_TABLE_PRIVILEGES = {
     "visit_note_history": ("SELECT",),
 }
 
-# The application may read only these columns of users. It cannot read
-# password_hash.
+# The application may read only these columns of users. Password
+# verifiers are not in users: they are in password_credentials, which the
+# application account cannot access.
 APP_USERS_COLUMNS = ("id", "email", "display_name", "role", "is_active")
 
 # Columns the application may give for a new user and change later. It
-# cannot write password_hash, id or the times, and it cannot delete users.
+# cannot write id or the times, and it cannot delete users.
 APP_USERS_INSERT_COLUMNS = ("email", "display_name", "role")
 APP_USERS_UPDATE_COLUMNS = ("email", "display_name", "role", "is_active")
 
@@ -419,6 +420,533 @@ def apply_app_permissions(app_user, database=None, *, password):
         cursor = connection.cursor()
         grant_app_permissions(cursor, app_user, MIGRATION_USER)
         check_app_permissions(cursor, app_user)
+        connection.commit()
+
+    except Exception:
+        if connection is not None:
+            connection.rollback()
+
+        raise
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+
+# Runtime capabilities for the authentication accounts (SEC-13). A runtime
+# account gets exactly one capability. Each capability lists the table
+# privileges: table -> privilege -> columns. SELECT, INSERT and UPDATE are
+# granted for the listed columns only, so a column added later is not
+# exposed by default. DELETE is a table privilege and is given as True.
+# The application account carelog_app gets none of these tables.
+ACCOUNT_AUTH_STATE_COLUMNS = (
+    "id",
+    "user_id",
+    "auth_generation",
+    "created_at",
+    "updated_at",
+)
+PASSWORD_CREDENTIALS_COLUMNS = (
+    "id",
+    "user_id",
+    "verifier",
+    "verifier_format",
+    "version",
+    "created_at",
+    "changed_at",
+)
+EXTERNAL_IDENTITIES_COLUMNS = (
+    "id",
+    "user_id",
+    "issuer",
+    "subject",
+    "state",
+    "verified_at",
+    "version",
+    "created_at",
+    "updated_at",
+)
+SESSIONS_COLUMNS = (
+    "id",
+    "user_id",
+    "token_digest",
+    "auth_generation",
+    "assurance_level",
+    "created_at",
+    "expires_at",
+    "revoked_at",
+)
+ONE_TIME_TOKENS_COLUMNS = (
+    "id",
+    "user_id",
+    "purpose",
+    "token_digest",
+    "issued_at",
+    "expires_at",
+    "consumed_at",
+)
+ADMIN_GUARD_COLUMNS = ("id", "guard_version")
+
+RUNTIME_CAPABILITIES = {
+    # Sessions, password credentials and one-time tokens.
+    "auth": {
+        "users": {
+            "SELECT": ("id", "role", "is_active"),
+        },
+        "account_auth_state": {
+            "SELECT": ACCOUNT_AUTH_STATE_COLUMNS,
+            "INSERT": ("user_id",),
+            "UPDATE": ("auth_generation", "updated_at"),
+        },
+        "password_credentials": {
+            "SELECT": PASSWORD_CREDENTIALS_COLUMNS,
+            "INSERT": ("user_id", "verifier", "verifier_format"),
+            "UPDATE": ("verifier", "verifier_format", "version", "changed_at"),
+            "DELETE": True,
+        },
+        "sessions": {
+            "SELECT": SESSIONS_COLUMNS,
+            "INSERT": (
+                "user_id",
+                "token_digest",
+                "auth_generation",
+                "assurance_level",
+                "expires_at",
+            ),
+            "UPDATE": ("revoked_at",),
+        },
+        "one_time_tokens": {
+            "SELECT": ONE_TIME_TOKENS_COLUMNS,
+            "INSERT": ("user_id", "purpose", "token_digest", "expires_at"),
+            "UPDATE": ("consumed_at",),
+        },
+        "admin_guard": {
+            "SELECT": ADMIN_GUARD_COLUMNS,
+            "UPDATE": ("guard_version",),
+        },
+    },
+    # External (OIDC) identities.
+    "identity": {
+        "users": {
+            "SELECT": ("id", "is_active"),
+        },
+        "account_auth_state": {
+            "SELECT": ("user_id", "auth_generation"),
+            "UPDATE": ("auth_generation", "updated_at"),
+        },
+        "external_identities": {
+            "SELECT": EXTERNAL_IDENTITIES_COLUMNS,
+            "INSERT": ("user_id", "issuer", "subject", "state", "verified_at"),
+            "UPDATE": ("state", "version", "updated_at"),
+            "DELETE": True,
+        },
+        "admin_guard": {
+            "SELECT": ADMIN_GUARD_COLUMNS,
+            "UPDATE": ("guard_version",),
+        },
+    },
+    # Removal of expired sessions and one-time tokens.
+    "auth_maintenance": {
+        "sessions": {
+            "SELECT": ("id", "expires_at"),
+            "DELETE": True,
+        },
+        "one_time_tokens": {
+            "SELECT": ("id", "expires_at"),
+            "DELETE": True,
+        },
+    },
+    # There are no MFA tables before SEC-24, so the account gets nothing.
+    "mfa": {},
+}
+
+
+def get_runtime_privileges(capability):
+    if capability not in RUNTIME_CAPABILITIES:
+        raise ValueError("Unknown runtime capability")
+
+    return RUNTIME_CAPABILITIES[capability]
+
+
+def grant_runtime_permissions(cursor, role_user, owner_user, capability):
+    privileges_by_table = get_runtime_privileges(capability)
+
+    if role_user == MIGRATION_USER or role_user == owner_user:
+        raise ValueError("A runtime account cannot be the migration or owner account")
+
+    # sql.Identifier quotes the account, table and column names safely.
+    # The privilege, table and column names come only from the fixed
+    # definitions above.
+    user = sql.Identifier(role_user)
+    owner = sql.Identifier(owner_user)
+
+    # Remove earlier privileges first, so that only the listed ones remain.
+    # Revoking a table privilege also revokes its column privileges.
+    cursor.execute(
+        sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {}").format(user)
+    )
+    cursor.execute(
+        sql.SQL("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {}").format(user)
+    )
+
+    # A runtime account gets no default privileges on future objects of
+    # the owner. Both the schema and the global defaults are removed.
+    default_privileges = [
+        "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
+        "REVOKE ALL ON TABLES FROM {}",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
+        "REVOKE ALL ON SEQUENCES FROM {}",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE {} REVOKE ALL ON TABLES FROM {}",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE {} REVOKE ALL ON SEQUENCES FROM {}",
+    ]
+
+    for query in default_privileges:
+        cursor.execute(sql.SQL(query).format(owner, user))
+
+    for table, privileges in privileges_by_table.items():
+        for privilege, columns in privileges.items():
+            if privilege == "DELETE":
+                query = sql.SQL("GRANT DELETE ON TABLE {} TO {}")
+                cursor.execute(query.format(sql.Identifier(table), user))
+                continue
+
+            if privilege not in ("SELECT", "INSERT", "UPDATE"):
+                raise ValueError("Invalid runtime privilege")
+
+            column_names = []
+
+            for column in columns:
+                column_names.append(sql.Identifier(column))
+
+            query = sql.SQL("GRANT " + privilege + " ({}) ON TABLE {} TO {}")
+            cursor.execute(
+                query.format(
+                    sql.SQL(", ").join(column_names),
+                    sql.Identifier(table),
+                    user,
+                )
+            )
+
+
+def check_runtime_role(cursor, role_user):
+    # A runtime account must be an ordinary login account.
+    cursor.execute("""
+        SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+        FROM pg_roles
+        WHERE rolname = %s
+    """, (role_user,))
+
+    result = cursor.fetchone()
+
+    if result is None:
+        raise RuntimeError("Runtime account is missing")
+
+    for value in result:
+        if value:
+            raise RuntimeError(
+                "Runtime account has excessive role attributes. "
+                "Manual review required"
+            )
+
+    # A member of another role gets the privileges of that role. A role
+    # that is a member of the account gives its own privileges to it.
+    cursor.execute("""
+        SELECT COUNT(*)
+        FROM pg_auth_members AS m
+        JOIN pg_roles AS r
+          ON r.oid = m.member OR r.oid = m.roleid
+        WHERE r.rolname = %s
+    """, (role_user,))
+
+    if cursor.fetchone()[0] != 0:
+        raise RuntimeError(
+            "Runtime account has role memberships. Manual review required"
+        )
+
+    # The owner of a table, function, schema or database can always change
+    # it.
+    cursor.execute("""
+        SELECT
+            (SELECT COUNT(*) FROM pg_class WHERE relowner = r.oid),
+            (SELECT COUNT(*) FROM pg_proc WHERE proowner = r.oid),
+            (SELECT COUNT(*) FROM pg_namespace WHERE nspowner = r.oid),
+            (SELECT COUNT(*) FROM pg_database
+             WHERE datname = current_database() AND datdba = r.oid)
+        FROM pg_roles AS r
+        WHERE r.rolname = %s
+    """, (role_user,))
+
+    for count in cursor.fetchone():
+        if count != 0:
+            raise RuntimeError(
+                "Runtime account owns database objects. Manual review required"
+            )
+
+    # CREATE would allow new tables in the schema or new schemas.
+    cursor.execute("""
+        SELECT has_schema_privilege(%s, 'public', 'CREATE'),
+               has_database_privilege(%s, current_database(), 'CREATE')
+    """, (role_user, role_user))
+
+    for value in cursor.fetchone():
+        if value:
+            raise RuntimeError(
+                "Runtime account can create database objects. "
+                "Manual review required"
+            )
+
+
+def check_runtime_default_privileges(cursor, role_user):
+    # Default privileges of any account must not give the runtime account
+    # (or PUBLIC, grantee 0) privileges on tables (r) or sequences (S)
+    # created later.
+    cursor.execute("""
+        SELECT a.grantee, d.defaclobjtype, a.privilege_type
+        FROM pg_default_acl AS d
+        CROSS JOIN LATERAL aclexplode(d.defaclacl) AS a
+        WHERE (a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %s)
+               OR a.grantee = 0)
+          AND d.defaclobjtype IN ('r', 'S')
+        ORDER BY a.grantee, d.defaclobjtype, a.privilege_type
+    """, (role_user,))
+
+    result = cursor.fetchone()
+
+    if result is not None:
+        grantee, object_type, privilege = result
+
+        if grantee == 0:
+            receiver = "PUBLIC"
+        else:
+            receiver = "Runtime account"
+
+        if object_type == "r":
+            objects = "tables"
+        else:
+            objects = "sequences"
+
+        raise RuntimeError(
+            f"{receiver} has default privilege {privilege} on new {objects}. "
+            "An administrator must remove it with ALTER DEFAULT PRIVILEGES. "
+            "Manual review required"
+        )
+
+
+def check_runtime_grant_options(cursor, role_user):
+    # The runtime account must not be able to pass privileges on. Check the
+    # table ACLs and the column ACLs of the public tables.
+    cursor.execute("""
+        SELECT COUNT(*)
+        FROM pg_class AS c
+        CROSS JOIN LATERAL aclexplode(c.relacl) AS a
+        WHERE c.relnamespace = 'public'::regnamespace
+          AND c.relkind IN ('r', 'p')
+          AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %s)
+          AND a.is_grantable
+    """, (role_user,))
+
+    table_grant_options = cursor.fetchone()[0]
+
+    cursor.execute("""
+        SELECT COUNT(*)
+        FROM pg_attribute AS t
+        JOIN pg_class AS c
+          ON c.oid = t.attrelid
+        CROSS JOIN LATERAL aclexplode(t.attacl) AS a
+        WHERE c.relnamespace = 'public'::regnamespace
+          AND c.relkind IN ('r', 'p')
+          AND NOT t.attisdropped
+          AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %s)
+          AND a.is_grantable
+    """, (role_user,))
+
+    column_grant_options = cursor.fetchone()[0]
+
+    if table_grant_options != 0 or column_grant_options != 0:
+        raise RuntimeError(
+            "Runtime account has grant options. Manual review required"
+        )
+
+
+def check_runtime_view_permissions(cursor, role_user):
+    # The runtime account has no privileges on user-defined views. Include
+    # other schemas and use relation IDs so search_path cannot hide a view.
+    cursor.execute("""
+        SELECT c.oid, n.nspname, c.relname
+        FROM pg_class AS c
+        JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('v', 'm')
+          AND left(n.nspname, 3) <> 'pg_'
+          AND n.nspname <> 'information_schema'
+        ORDER BY n.nspname, c.relname
+    """)
+
+    for view_id, schema, view in cursor.fetchall():
+        for privilege in TABLE_PRIVILEGES:
+            cursor.execute(
+                "SELECT has_table_privilege(%s, %s::oid, %s)",
+                (role_user, view_id, privilege),
+            )
+            has_privilege = cursor.fetchone()[0]
+
+            if not has_privilege and privilege in COLUMN_PRIVILEGES:
+                cursor.execute(
+                    "SELECT has_any_column_privilege(%s, %s::oid, %s)",
+                    (role_user, view_id, privilege),
+                )
+                has_privilege = cursor.fetchone()[0]
+
+            if has_privilege:
+                raise RuntimeError(
+                    f"Runtime account has excessive privilege: "
+                    f"{privilege} on view {schema}.{view}. Manual review required"
+                )
+
+
+def check_runtime_table_columns(cursor, role_user, table, allowed_columns_by_privilege):
+    # Every column of the table must have exactly the listed column
+    # privileges. has_column_privilege() is also true when the privilege is
+    # held for the whole table, so a table-wide grant is found as well.
+    cursor.execute("""
+        SELECT a.attname
+        FROM pg_attribute AS a
+        WHERE a.attrelid = %s::regclass
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+        ORDER BY a.attnum
+    """, (table,))
+
+    columns = []
+
+    for row in cursor.fetchall():
+        columns.append(row[0])
+
+    for column in columns:
+        for privilege in COLUMN_PRIVILEGES:
+            allowed_columns = allowed_columns_by_privilege.get(privilege, ())
+
+            cursor.execute(
+                "SELECT has_column_privilege(%s, %s, %s, %s)",
+                (role_user, table, column, privilege),
+            )
+            has_privilege = cursor.fetchone()[0]
+
+            if column in allowed_columns:
+                if not has_privilege:
+                    raise RuntimeError(
+                        f"Runtime account is missing privilege: "
+                        f"{privilege} on {table}.{column}"
+                    )
+
+            elif has_privilege:
+                raise RuntimeError(
+                    f"Runtime account has excessive privilege: "
+                    f"{privilege} on {table}.{column}. Manual review required"
+                )
+
+
+def check_runtime_permissions(cursor, role_user, capability):
+    privileges_by_table = get_runtime_privileges(capability)
+
+    check_runtime_role(cursor, role_user)
+    check_runtime_default_privileges(cursor, role_user)
+
+    cursor.execute("""
+        SELECT tablename
+        FROM pg_tables
+        WHERE schemaname = 'public'
+        ORDER BY tablename
+    """)
+
+    tables = []
+
+    for row in cursor.fetchall():
+        tables.append(row[0])
+
+    for table in privileges_by_table:
+        if table not in tables:
+            raise RuntimeError(f"Runtime account table is missing: {table}")
+
+    for table in tables:
+        allowed = privileges_by_table.get(table, {})
+
+        # Table-level privileges: only DELETE can be given for the whole
+        # table. All others, including SELECT, INSERT and UPDATE, are
+        # column privileges.
+        for privilege in TABLE_PRIVILEGES:
+            cursor.execute(
+                "SELECT has_table_privilege(%s, %s, %s)",
+                (role_user, table, privilege),
+            )
+            table_privilege = cursor.fetchone()[0]
+
+            if privilege == "DELETE" and allowed.get("DELETE", False):
+                if not table_privilege:
+                    raise RuntimeError(
+                        f"Runtime account is missing privilege: "
+                        f"{privilege} on {table}"
+                    )
+
+            elif table_privilege:
+                raise RuntimeError(
+                    f"Runtime account has excessive privilege: "
+                    f"{privilege} on {table}. Manual review required"
+                )
+
+        check_runtime_table_columns(cursor, role_user, table, allowed)
+
+    check_runtime_view_permissions(cursor, role_user)
+    check_runtime_grant_options(cursor, role_user)
+
+    # Identity columns do not need sequence privileges. Changing a sequence
+    # could break the id values of new rows.
+    cursor.execute("""
+        SELECT sequencename
+        FROM pg_sequences
+        WHERE schemaname = 'public'
+        ORDER BY sequencename
+    """)
+
+    sequences = []
+
+    for row in cursor.fetchall():
+        sequences.append(row[0])
+
+    for sequence in sequences:
+        cursor.execute(
+            "SELECT has_sequence_privilege(%s, %s, 'USAGE, SELECT, UPDATE')",
+            (role_user, sequence),
+        )
+
+        if cursor.fetchone()[0]:
+            raise RuntimeError(
+                f"Runtime account has privileges on sequence {sequence}. "
+                "Manual review required"
+            )
+
+
+def apply_runtime_permissions(role_user, capability, database=None, *, password):
+    if not password:
+        raise ValueError("A password for carelog_migrator is required")
+
+    connection = None
+    cursor = None
+
+    try:
+        # The migration account owns the tables, so it can grant and
+        # revoke their privileges.
+        connection = get_postgres_connection(
+            database=database,
+            user=MIGRATION_USER,
+            password=password,
+        )
+
+        cursor = connection.cursor()
+        grant_runtime_permissions(cursor, role_user, MIGRATION_USER, capability)
+        check_runtime_permissions(cursor, role_user, capability)
         connection.commit()
 
     except Exception:

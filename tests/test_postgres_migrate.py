@@ -20,6 +20,7 @@ from carelog.database.postgres_migrations import (
     v011_visit_trip_legs,
     v012_foreign_key_indexes,
     v014_user_tracking,
+    v017_authentication,
 )
 from tests.postgres_helpers import (
     get_columns,
@@ -32,7 +33,10 @@ from tests.postgres_helpers import (
 )
 
 
-EXPECTED_VERSIONS = set(range(1, 17))
+EXPECTED_VERSIONS = set(range(1, 18))
+
+# The versions before the authentication tables of v017
+VERSIONS_UNTIL_V016 = set(range(1, 17))
 
 # The versions before the nullable password of v016
 VERSIONS_UNTIL_V015 = set(range(1, 16))
@@ -86,6 +90,17 @@ def build_database_until(cursor, last_version):
 def function_exists(cursor, name):
     cursor.execute("SELECT COUNT(*) FROM pg_proc WHERE proname = %s", (name,))
     return cursor.fetchone()[0] == 1
+
+
+def insert_pre_v017_user(cursor, email="test.user@example.com", role="worker", is_active=True):
+    # Before v017 users.password_hash is NOT NULL, so the historical tests
+    # give every user a synthetic hash. Used only for databases up to v016.
+    cursor.execute(
+        "INSERT INTO users (email, display_name, role, is_active, password_hash) "
+        "VALUES (%s, 'Test User', %s, %s, 'test-only-hash') RETURNING id",
+        (email, role, is_active),
+    )
+    return cursor.fetchone()[0]
 
 
 def test_run_migrations_requires_password():
@@ -273,6 +288,29 @@ def test_run_migrations_creates_business_constraints(postgres_cursor, migration_
         ("expenses", "chk_expenses_amount"),
     }
 
+    # The CHECK constraints of the authentication tables of v017
+    expected |= {
+        ("account_auth_state", "chk_account_auth_state_generation"),
+        ("password_credentials", "chk_password_credentials_verifier"),
+        ("password_credentials", "chk_password_credentials_format"),
+        ("password_credentials", "chk_password_credentials_version"),
+        ("external_identities", "chk_external_identities_issuer"),
+        ("external_identities", "chk_external_identities_subject"),
+        ("external_identities", "chk_external_identities_state"),
+        ("external_identities", "chk_external_identities_version"),
+        ("sessions", "chk_sessions_token_digest"),
+        ("sessions", "chk_sessions_generation"),
+        ("sessions", "chk_sessions_assurance"),
+        ("sessions", "chk_sessions_expiry"),
+        ("sessions", "chk_sessions_revoked"),
+        ("one_time_tokens", "chk_one_time_tokens_purpose"),
+        ("one_time_tokens", "chk_one_time_tokens_token_digest"),
+        ("one_time_tokens", "chk_one_time_tokens_expiry"),
+        ("one_time_tokens", "chk_one_time_tokens_consumed"),
+        ("admin_guard", "chk_admin_guard_single_row"),
+        ("admin_guard", "chk_admin_guard_version"),
+    }
+
     assert constraints == expected
 
 
@@ -329,6 +367,11 @@ def test_run_migrations_creates_foreign_key_indexes(postgres_cursor, migration_d
     assert postgres_cursor.fetchall() == [
         ("expenses", "idx_expenses_user_id"),
         ("expenses", "idx_expenses_visit_id"),
+        ("external_identities", "idx_external_identities_user_id"),
+        ("one_time_tokens", "idx_one_time_tokens_expires_at"),
+        ("one_time_tokens", "idx_one_time_tokens_user_id"),
+        ("sessions", "idx_sessions_expires_at"),
+        ("sessions", "idx_sessions_user_id"),
         ("trips", "idx_trips_client_id"),
         ("visit_note_history", "idx_visit_note_history_note_id"),
         ("visit_notes", "idx_visit_notes_visit_id"),
@@ -615,7 +658,7 @@ def test_upgrade_from_v013_database(postgres_cursor, migration_database):
     postgres_migrate.validate_schema(postgres_cursor, VERSIONS_UNTIL_V013)
 
     # Users may exist already. v014 does not change the users table.
-    user_id = insert_user(postgres_cursor)
+    user_id = insert_pre_v017_user(postgres_cursor)
 
     # The first run adds v014 to v016, the second run changes nothing.
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
@@ -641,8 +684,8 @@ def test_v015_preserves_legacy_history_and_reads_it_in_edit_order(
     cursor = postgres_cursor
     with cursor.connection.transaction():
         build_database_until(cursor, 14)
-    worker_id = insert_user(cursor)
-    admin_id = insert_user(cursor, "admin.test@example.com", "admin")
+    worker_id = insert_pre_v017_user(cursor)
+    admin_id = insert_pre_v017_user(cursor, "admin.test@example.com", "admin")
     visit_id = insert_visit(cursor, worker_id)
     cursor.execute(
         "INSERT INTO visit_notes (visit_id, content, created_by_user_id) "
@@ -691,7 +734,11 @@ def test_upgrade_from_v015_database_keeps_users_and_hashes(postgres_cursor, migr
     postgres_migrate.validate_schema(postgres_cursor, VERSIONS_UNTIL_V015)
 
     # An existing account keeps its password hash through the upgrade
-    user_id = insert_user(postgres_cursor)
+    user_id = insert_pre_v017_user(postgres_cursor)
+    postgres_cursor.execute(
+        "UPDATE users SET password_hash = 'test-only-hash' WHERE id = %s",
+        (user_id,),
+    )
 
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
@@ -699,31 +746,42 @@ def test_upgrade_from_v015_database_keeps_users_and_hashes(postgres_cursor, migr
     assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
     postgres_migrate.validate_schema(postgres_cursor, EXPECTED_VERSIONS)
 
+    # The hash moved to password_credentials; users keeps the profile
     postgres_cursor.execute(
-        "SELECT email, password_hash, is_active FROM users WHERE id = %s",
+        "SELECT email, is_active FROM users WHERE id = %s",
         (user_id,),
     )
 
-    assert postgres_cursor.fetchone() == ("test.user@example.com", "test-only-hash", True)
+    assert postgres_cursor.fetchone() == ("test.user@example.com", True)
+
+    postgres_cursor.execute(
+        "SELECT verifier, verifier_format FROM password_credentials WHERE user_id = %s",
+        (user_id,),
+    )
+
+    assert postgres_cursor.fetchone() == ("test-only-hash", "legacy")
 
 
 def test_run_migrations_allows_users_without_password(postgres_cursor, migration_database):
     postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
 
     for column in get_columns(postgres_cursor, "users"):
-        if column[0] == "password_hash":
-            assert column[2] == "YES"
+        assert column[0] != "password_hash"
 
-    # An account without a password is valid after the fresh install
+    # An account without a password is valid after the fresh install: it
+    # has no credential row, so no password sign-in is possible.
     postgres_cursor.execute(
-        "INSERT INTO users (email, display_name, password_hash) "
-        "VALUES ('no.password.test@example.com', 'No Password', NULL) RETURNING id"
+        "INSERT INTO users (email, display_name) "
+        "VALUES ('no.password.test@example.com', 'No Password') RETURNING id"
     )
     user_id = postgres_cursor.fetchone()[0]
 
-    postgres_cursor.execute("SELECT password_hash FROM users WHERE id = %s", (user_id,))
+    postgres_cursor.execute(
+        "SELECT COUNT(*) FROM password_credentials WHERE user_id = %s",
+        (user_id,),
+    )
 
-    assert postgres_cursor.fetchone() == (None,)
+    assert postgres_cursor.fetchone() == (0,)
 
 
 def test_v014_stops_when_records_have_unknown_creator(postgres_cursor, migration_database):
@@ -731,7 +789,7 @@ def test_v014_stops_when_records_have_unknown_creator(postgres_cursor, migration
 
     # Development data from before user tracking. A user exists, but the
     # old rows are never linked to it automatically.
-    user_id = insert_user(postgres_cursor)
+    user_id = insert_pre_v017_user(postgres_cursor)
     client_id = insert_client(postgres_cursor)
     service_id = insert_service(postgres_cursor)
 
@@ -908,11 +966,35 @@ def test_run_migrations_rejects_missing_table(postgres_cursor, migration_databas
             "DROP TRIGGER trg_visit_trip_legs_created_by ON visit_trip_legs",
             "Invalid triggers in table: visit_trip_legs",
         ),
-        # Password of v016: an account may have no password, so the
-        # column must stay nullable
+        # Password of v017: the hash column was dropped, so it must not
+        # come back to users
         (
-            "ALTER TABLE users ALTER COLUMN password_hash SET NOT NULL",
+            "ALTER TABLE users ADD COLUMN password_hash VARCHAR(255)",
             "Invalid columns in table: users",
+        ),
+        # Authentication tables of v017
+        (
+            "ALTER TABLE sessions ALTER COLUMN token_digest TYPE VARCHAR(64)",
+            "Invalid columns in table: sessions",
+        ),
+        (
+            "ALTER TABLE password_credentials DROP CONSTRAINT chk_password_credentials_format; "
+            "ALTER TABLE password_credentials ADD CONSTRAINT chk_password_credentials_format "
+            "CHECK (verifier_format IN ('legacy', 'argon2id', 'plain'))",
+            "Invalid CHECK constraint: password_credentials.chk_password_credentials_format",
+        ),
+        (
+            "DROP INDEX idx_sessions_user_id",
+            "Invalid indexes in table: sessions",
+        ),
+        (
+            "ALTER TABLE admin_guard DROP CONSTRAINT chk_admin_guard_single_row; "
+            "ALTER TABLE admin_guard ADD CONSTRAINT chk_admin_guard_single_row CHECK (id >= 1)",
+            "Invalid CHECK constraint: admin_guard.chk_admin_guard_single_row",
+        ),
+        (
+            "ALTER TABLE external_identities DROP CONSTRAINT external_identities_user_id_fkey",
+            "Invalid foreign keys in table: external_identities",
         ),
     ],
 )
@@ -938,3 +1020,238 @@ def test_run_migrations_requires_public_schema(postgres_cursor, migration_databa
         postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
 
     assert not table_exists(postgres_cursor, "schema_migrations")
+
+
+# Migration v017: authentication tables and the move of password hashes
+
+AUTH_TABLES = (
+    "account_auth_state",
+    "password_credentials",
+    "external_identities",
+    "sessions",
+    "one_time_tokens",
+    "admin_guard",
+)
+
+
+def build_v016_database(cursor):
+    # v014 needs a transaction for LOCK TABLE, so the old database is built
+    # in one transaction.
+    with cursor.connection.transaction():
+        build_database_until(cursor, 16)
+
+
+def set_password_hash(cursor, user_id, password_hash):
+    cursor.execute(
+        "UPDATE users SET password_hash = %s WHERE id = %s",
+        (password_hash, user_id),
+    )
+
+
+def get_user_profiles(cursor):
+    cursor.execute(
+        "SELECT id, email, display_name, role, is_active "
+        "FROM users ORDER BY id"
+    )
+    return cursor.fetchall()
+
+
+def test_run_migrations_creates_authentication_tables(postgres_cursor, migration_database):
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    for table in AUTH_TABLES:
+        assert table_exists(postgres_cursor, table)
+
+    column_names = []
+
+    for column in get_columns(postgres_cursor, "users"):
+        column_names.append(column[0])
+
+    assert "password_hash" not in column_names
+
+    # The single guard row exists from the start
+    postgres_cursor.execute("SELECT id, guard_version FROM admin_guard")
+    assert postgres_cursor.fetchall() == [(1, 1)]
+
+    postgres_cursor.execute("SELECT COUNT(*) FROM account_auth_state")
+    assert postgres_cursor.fetchone()[0] == 0
+
+    postgres_migrate.validate_schema(postgres_cursor, EXPECTED_VERSIONS)
+
+    # A second run changes nothing, also not the guard row
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
+    postgres_cursor.execute("SELECT id, guard_version FROM admin_guard")
+    assert postgres_cursor.fetchall() == [(1, 1)]
+
+
+def test_upgrade_from_v016_database_moves_password_hashes(postgres_cursor, migration_database):
+    build_v016_database(postgres_cursor)
+
+    admin_id = insert_user(postgres_cursor, "admin.hash.test@example.com", "admin")
+    worker_id = insert_user(postgres_cursor, "worker.hash.test@example.com", "worker")
+    inactive_id = insert_user(postgres_cursor, "inactive.hash.test@example.com", "worker", False)
+
+    # Synthetic verifiers with characters that a copy could damage
+    admin_hash = "test-only-hash$argon2id$v=19$m=65536,t=3,p=4+/=="
+    worker_hash = "test-only-hash-worker"
+
+    set_password_hash(postgres_cursor, admin_id, admin_hash)
+    set_password_hash(postgres_cursor, worker_id, worker_hash)
+
+    # A NULL hash means no password. The inactive user has none.
+    visit_id = insert_visit(postgres_cursor, admin_id)
+    profiles_before = get_user_profiles(postgres_cursor)
+
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
+    postgres_migrate.validate_schema(postgres_cursor, EXPECTED_VERSIONS)
+
+    # The profile columns and the ids are unchanged
+    assert get_user_profiles(postgres_cursor) == profiles_before
+
+    # The guard row was added once, by the first run only
+    postgres_cursor.execute("SELECT id, guard_version FROM admin_guard")
+    assert postgres_cursor.fetchall() == [(1, 1)]
+
+    # Every non-NULL hash is copied byte-identical as a legacy verifier
+    postgres_cursor.execute(
+        "SELECT user_id, verifier, verifier_format "
+        "FROM password_credentials ORDER BY user_id"
+    )
+    assert postgres_cursor.fetchall() == [
+        (admin_id, admin_hash, "legacy"),
+        (worker_id, worker_hash, "legacy"),
+    ]
+
+    # The NULL account has no credential row
+    postgres_cursor.execute(
+        "SELECT COUNT(*) FROM password_credentials WHERE user_id = %s",
+        (inactive_id,),
+    )
+    assert postgres_cursor.fetchone()[0] == 0
+
+    # Every user has an authorization state, and nothing else was invented
+    postgres_cursor.execute(
+        "SELECT user_id, auth_generation FROM account_auth_state ORDER BY user_id"
+    )
+    assert postgres_cursor.fetchall() == [
+        (admin_id, 1),
+        (worker_id, 1),
+        (inactive_id, 1),
+    ]
+
+    for table in ("sessions", "one_time_tokens", "external_identities"):
+        postgres_cursor.execute(f"SELECT COUNT(*) FROM {table}")
+        assert postgres_cursor.fetchone()[0] == 0
+
+    # The old business rows still point to the same users
+    postgres_cursor.execute(
+        "SELECT user_id, created_by_user_id FROM visits WHERE id = %s",
+        (visit_id,),
+    )
+    assert postgres_cursor.fetchone() == (admin_id, admin_id)
+
+
+@pytest.mark.parametrize("blank_hash", ["", "   "])
+def test_upgrade_from_v016_stops_on_blank_hash(postgres_cursor, migration_database, blank_hash):
+    build_v016_database(postgres_cursor)
+
+    user_id = insert_user(postgres_cursor, "blank.hash.test@example.com")
+    set_password_hash(postgres_cursor, user_id, blank_hash)
+    profiles_before = get_user_profiles(postgres_cursor)
+
+    with pytest.raises(RuntimeError, match="1 user accounts have a blank password hash") as error:
+        postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    # The message names no account and no hash value
+    assert "blank.hash.test@example.com" not in str(error.value)
+
+    # Nothing of v017 was saved
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == VERSIONS_UNTIL_V016
+    postgres_migrate.validate_schema(postgres_cursor, VERSIONS_UNTIL_V016)
+
+    for table in AUTH_TABLES:
+        assert not table_exists(postgres_cursor, table)
+
+    postgres_cursor.execute("SELECT password_hash FROM users WHERE id = %s", (user_id,))
+    assert postgres_cursor.fetchone() == (blank_hash,)
+    assert get_user_profiles(postgres_cursor) == profiles_before
+
+    # After the administrator fixes the account by hand, the migration runs
+    set_password_hash(postgres_cursor, user_id, None)
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
+
+
+@pytest.mark.parametrize(
+    ("extra_sql", "message"),
+    [
+        (None, "Simulated migration failure"),
+        (
+            "CREATE INDEX idx_sessions_unexpected ON sessions (assurance_level)",
+            "Invalid indexes in table: sessions",
+        ),
+    ],
+)
+def test_failed_authentication_migration_is_rolled_back(
+    postgres_cursor,
+    migration_database,
+    monkeypatch,
+    extra_sql,
+    message
+):
+    build_v016_database(postgres_cursor)
+
+    user_id = insert_user(postgres_cursor, "rollback.hash.test@example.com")
+    set_password_hash(postgres_cursor, user_id, "test-only-hash-rollback")
+    profiles_before = get_user_profiles(postgres_cursor)
+
+    # The real v017 runs first, then the failure happens inside the same
+    # transaction, after the tables and the copy exist.
+    def upgrade_then_fail(cursor):
+        v017_authentication.upgrade(cursor)
+
+        if extra_sql is None:
+            raise RuntimeError("Simulated migration failure")
+
+        cursor.execute(extra_sql)
+
+    original_migrations = postgres_migrate.MIGRATIONS
+    failing_migrations = []
+
+    for version, table, upgrade in original_migrations:
+        if version == 17:
+            upgrade = upgrade_then_fail
+
+        failing_migrations.append((version, table, upgrade))
+
+    monkeypatch.setattr(postgres_migrate, "MIGRATIONS", failing_migrations)
+
+    with pytest.raises(RuntimeError, match=message):
+        postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    # No auth table, no version record, and the hash is still in users
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == VERSIONS_UNTIL_V016
+
+    for table in AUTH_TABLES:
+        assert not table_exists(postgres_cursor, table)
+
+    postgres_cursor.execute("SELECT password_hash FROM users WHERE id = %s", (user_id,))
+    assert postgres_cursor.fetchone() == ("test-only-hash-rollback",)
+    assert get_user_profiles(postgres_cursor) == profiles_before
+
+    # The next run without the failure completes the migration
+    monkeypatch.setattr(postgres_migrate, "MIGRATIONS", original_migrations)
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
+    postgres_cursor.execute(
+        "SELECT verifier FROM password_credentials WHERE user_id = %s",
+        (user_id,),
+    )
+    assert postgres_cursor.fetchone() == ("test-only-hash-rollback",)

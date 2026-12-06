@@ -20,8 +20,8 @@ def test_users_constraints(migrated_cursor):
     cursor = migrated_cursor
 
     cursor.execute(
-        "INSERT INTO users (email, display_name, password_hash) "
-        "VALUES ('worker@example.com', 'Worker', 'test-hash') "
+        "INSERT INTO users (email, display_name) "
+        "VALUES ('worker@example.com', 'Worker') "
         "RETURNING id, role, is_active"
     )
     user_id, role, is_active = cursor.fetchone()
@@ -33,15 +33,15 @@ def test_users_constraints(migrated_cursor):
     # The same email in other letter case is a duplicate
     assert_postgres_error(
         cursor, psycopg.errors.UniqueViolation,
-        "INSERT INTO users (email, display_name, password_hash) "
-        "VALUES ('Worker@Example.com', 'Other', 'test-hash')",
+        "INSERT INTO users (email, display_name) "
+        "VALUES ('Worker@Example.com', 'Other')",
     )
 
     # The role must be admin or worker
     assert_postgres_error(
         cursor, psycopg.errors.CheckViolation,
-        "INSERT INTO users (email, display_name, password_hash, role) "
-        "VALUES ('other@example.com', 'Other', 'test-hash', 'unknown')",
+        "INSERT INTO users (email, display_name, role) "
+        "VALUES ('other@example.com', 'Other', 'unknown')",
     )
 
 
