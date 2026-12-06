@@ -10,7 +10,7 @@ def select_password_credential(cursor: Cursor, user_id: int) -> dict | None:
     execute_auth_statement(
         cursor,
         """
-        SELECT user_id, verifier, verifier_format, version, changed_at
+        SELECT id, user_id, verifier, verifier_format, version, changed_at
         FROM password_credentials
         WHERE user_id = %s
         """,
@@ -23,9 +23,10 @@ def select_password_credential(cursor: Cursor, user_id: int) -> dict | None:
         return None
 
     return {
-        "user_id": result[0],
-        "verifier": result[1],
-        "verifier_format": result[2],
-        "version": result[3],
-        "changed_at": result[4],
+        "id": result[0],
+        "user_id": result[1],
+        "verifier": result[2],
+        "verifier_format": result[3],
+        "version": result[4],
+        "changed_at": result[5],
     }
