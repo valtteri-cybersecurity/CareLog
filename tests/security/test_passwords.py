@@ -1,4 +1,4 @@
-"""Tests for carelog.security.passwords (SEC-14).
+"""Tests for carelog.security.passwords (SEC-14, hardened in SEC-15).
 
 Pure unit tests: they do not touch the database. All passwords and hashes
 are synthetic. The marker strings show that no input is echoed in an error.
@@ -8,6 +8,12 @@ import logging
 import time
 
 import pytest
+from argon2.exceptions import (
+    HashingError,
+    InvalidHashError,
+    VerificationError,
+    VerifyMismatchError,
+)
 from argon2.low_level import Type, hash_secret
 
 from carelog.security import passwords
@@ -15,9 +21,12 @@ from carelog.security.passwords import (
     DEFAULT_CONFIG,
     InvalidPasswordError,
     InvalidPasswordHashError,
+    PasswordBackendError,
     PasswordConfigError,
     PasswordHashingConfig,
     PasswordHashingError,
+    PasswordResourceError,
+    check_password_input,
     hash_password,
     needs_rehash,
     verify_password,
@@ -90,8 +99,8 @@ def test_two_hashes_of_the_same_password_differ():
 
 
 def test_password_is_not_normalized():
-    # Unicode normalisation belongs to SEC-15. The composed and the
-    # decomposed form of e-acute are different passwords here.
+    # No normalisation is applied (SEC-14 Unicode contract, kept in SEC-15).
+    # The composed and the decomposed form of e-acute are different passwords.
     composed = "é"
     decomposed = "é"
     stored = hash_password(composed)
@@ -116,7 +125,7 @@ def test_needs_rehash_is_false_for_default_profile(good_hash):
 
 
 def test_needs_rehash_is_true_for_stronger_profile():
-    stronger = PasswordHashingConfig(memory_cost_kib=32768, time_cost=2, parallelism=1)
+    stronger = PasswordHashingConfig(memory_cost_kib=65536, time_cost=3, parallelism=4)
     stronger_hash = hash_password(PASSWORD, stronger)
 
     assert verify_password(PASSWORD, stronger_hash) is True
@@ -124,13 +133,37 @@ def test_needs_rehash_is_true_for_stronger_profile():
     assert needs_rehash(stronger_hash, stronger) is False
 
 
-def test_weaker_hash_still_verifies_and_needs_rehash():
-    weaker_hash = build_hash_with_parameters(PASSWORD, 8192, 1, 1)
+def test_approved_stronger_profile_hash_still_verifies_and_needs_rehash():
+    older_hash = build_hash_with_parameters(PASSWORD, 65536, 3, 4)
 
-    # Inside the accepted bounds, so the login still works and the hash
-    # can be upgraded afterwards
-    assert verify_password(PASSWORD, weaker_hash) is True
-    assert needs_rehash(weaker_hash) is True
+    # An approved profile other than the current one still verifies, so the
+    # login works and the hash can be upgraded afterwards
+    assert verify_password(PASSWORD, older_hash) is True
+    assert needs_rehash(older_hash) is True
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        (8192, 1, 1),
+        (19455, 2, 1),
+        (19456, 1, 1),
+        (19456, 3, 1),
+        (19456, 2, 2),
+        (32768, 2, 1),
+        (65536, 3, 1),
+        (65536, 6, 4),
+    ],
+)
+def test_hash_outside_approved_profiles_is_rejected(parameters):
+    # Real hashes, but not exactly one approved profile. They are not
+    # verified, so a weak or an unapproved profile is never accepted.
+    unapproved = build_hash_with_parameters(PASSWORD, *parameters)
+
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, unapproved)
+    with pytest.raises(InvalidPasswordHashError):
+        needs_rehash(unapproved)
 
 
 # CONFIGURATION FLOORS AND MAXIMUMS
@@ -144,8 +177,11 @@ def test_weaker_hash_still_verifies_and_needs_rehash():
         {"time_cost": 1},
         {"parallelism": 0},
         {"memory_cost_kib": 65537},
+        {"memory_cost_kib": 32768},
         {"time_cost": 7},
+        {"time_cost": 3},
         {"parallelism": 5},
+        {"parallelism": 2},
         {"memory_cost_kib": True},
         {"time_cost": True},
         {"parallelism": False},
@@ -159,9 +195,16 @@ def test_config_outside_policy_is_rejected(config_values):
         PasswordHashingConfig(**config_values)
 
 
-def test_config_at_limits_is_accepted():
+def test_config_of_approved_profiles_is_accepted():
     PasswordHashingConfig(memory_cost_kib=19456, time_cost=2, parallelism=1)
-    PasswordHashingConfig(memory_cost_kib=65536, time_cost=6, parallelism=4)
+    PasswordHashingConfig(memory_cost_kib=65536, time_cost=3, parallelism=4)
+
+
+def test_approved_profiles_keep_the_sec14_floor():
+    for memory, time_cost, parallelism in passwords.APPROVED_PROFILES:
+        assert memory >= 19456
+        assert time_cost >= 2
+        assert parallelism >= 1
 
 
 def test_hash_password_rejects_a_config_of_another_type():
@@ -202,6 +245,9 @@ MALFORMED_HASHES = (
     "$argon2id$v=19$m=19456,t=2,p=1$" + "A" * 120 + "$" + HASH_TEXT,
     "$argon2id$v=19$m=19456,t=2,p=1$" + SALT_TEXT + "$" + "A" * 4,
     "$argon2id$v=19$m=19456,t=2,p=1$" + SALT_TEXT + "$" + "A" * 100,
+    "$argon2id$v=19$m=19456,t=2,p=1$" + "A" * 11 + "$" + HASH_TEXT,
+    "$argon2id$v=19$m=19456,t=2,p=1$" + "A" * 43 + "$" + HASH_TEXT,
+    "$argon2id$v=19$m=19456,t=2,p=1$" + SALT_TEXT + "$" + "A" * 22,
     "$argon2id$v=19$m=19456,t=2,p=1$" + "A" * 300 + "$" + HASH_TEXT,
     "test-only-hash-1",
     "legacy",
@@ -212,8 +258,11 @@ MALFORMED_HASHES = (
 
 
 @pytest.mark.parametrize("encoded_hash", MALFORMED_HASHES)
-def test_verify_returns_false_for_malformed_hash(encoded_hash):
-    assert verify_password(PASSWORD, encoded_hash) is False
+def test_verify_raises_for_malformed_hash(encoded_hash):
+    # A malformed hash is not a wrong password: it raises, it does not
+    # return False
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, encoded_hash)
 
 
 @pytest.mark.parametrize("encoded_hash", MALFORMED_HASHES)
@@ -223,8 +272,9 @@ def test_needs_rehash_rejects_malformed_hash(encoded_hash):
 
 
 @pytest.mark.parametrize("encoded_hash", [None, 123, b"test-only-hash"])
-def test_verify_returns_false_for_non_string_hash(encoded_hash):
-    assert verify_password(PASSWORD, encoded_hash) is False
+def test_verify_raises_for_non_string_hash(encoded_hash):
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, encoded_hash)
 
 
 def test_needs_rehash_rejects_non_string_hash():
@@ -235,12 +285,16 @@ def test_needs_rehash_rejects_non_string_hash():
 def test_verify_rejects_hash_with_oversize_length_without_parsing_fields():
     oversize = HASH_PREFIX + "A" * 300
 
-    assert verify_password(PASSWORD, oversize) is False
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, oversize)
 
 
 # RESOURCE BOUND: THE HASH IS REJECTED BEFORE ANY ARGON2 WORK
 
 RESOURCE_BOUND_HASHES = (
+    "$argon2id$v=19$m=65536,t=2,p=4$" + SALT_TEXT + "$" + HASH_TEXT,
+    "$argon2id$v=19$m=65536,t=10,p=4$" + SALT_TEXT + "$" + HASH_TEXT,
+    "$argon2id$v=19$m=131072,t=3,p=4$" + SALT_TEXT + "$" + HASH_TEXT,
     "$argon2id$v=19$m=4194304,t=2,p=1$" + SALT_TEXT + "$" + HASH_TEXT,
     "$argon2id$v=19$m=19456,t=4000000000,p=1$" + SALT_TEXT + "$" + HASH_TEXT,
     "$argon2id$v=19$m=19456,t=2,p=255$" + SALT_TEXT + "$" + HASH_TEXT,
@@ -251,11 +305,27 @@ RESOURCE_BOUND_HASHES = (
 def test_verify_rejects_huge_cost_quickly(encoded_hash):
     started = time.monotonic()
 
-    result = verify_password(PASSWORD, encoded_hash)
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, encoded_hash)
 
     elapsed = time.monotonic() - started
-    assert result is False
     assert elapsed < 0.5
+
+
+@pytest.mark.parametrize("encoded_hash", RESOURCE_BOUND_HASHES + tuple(MALFORMED_HASHES))
+def test_rejected_hash_never_reaches_the_argon2_backend(monkeypatch, encoded_hash):
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return True
+
+    monkeypatch.setattr(passwords, "verify_secret", spy)
+
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, encoded_hash)
+
+    assert calls == []
 
 
 # INPUT RULES OF THE PASSWORD
@@ -279,8 +349,171 @@ def test_hash_password_rejects_invalid_password(password):
 
 
 @pytest.mark.parametrize("password", INVALID_PASSWORDS)
-def test_verify_password_returns_false_for_invalid_password(good_hash, password):
-    assert verify_password(password, good_hash) is False
+def test_verify_password_raises_for_invalid_password(good_hash, password):
+    with pytest.raises(InvalidPasswordError):
+        verify_password(password, good_hash)
+
+
+@pytest.mark.parametrize("password", INVALID_PASSWORDS)
+def test_check_password_input_raises_for_invalid_password(password):
+    with pytest.raises(InvalidPasswordError):
+        check_password_input(password)
+
+
+@pytest.mark.parametrize("password", INVALID_PASSWORDS)
+def test_invalid_password_never_reaches_the_argon2_backend(monkeypatch, good_hash, password):
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return True
+
+    monkeypatch.setattr(passwords, "verify_secret", spy)
+
+    with pytest.raises(InvalidPasswordError):
+        verify_password(password, good_hash)
+
+    assert calls == []
+
+
+# PASSWORD EDGE CASES (all synthetic)
+
+EDGE_PASSWORDS = (
+    "a",
+    " ",
+    "  leading and trailing spaces  ",
+    "tab\tinside\tthe\tpassword",
+    "newline\ninside",
+    "päivää-ääkköset-åäö",
+    "密码测试密码测试密码测试",
+    "emoji-\U0001F600\U0001F680-password",
+    "!@#$%^&*()_+-=[]{};':\",./<>?|`~",
+    "e\u0301e\u0301e\u0301e\u0301e\u0301",
+    "a" * 64,
+    "a" * MAX_PASSWORD_BYTES,
+    "é" * 512,
+    "\U0001F600" * 256,
+)
+
+
+@pytest.mark.parametrize("password", EDGE_PASSWORDS)
+def test_edge_password_round_trips_exactly(password):
+    stored = hash_password(password)
+
+    assert verify_password(password, stored) is True
+
+
+def test_password_is_not_trimmed_or_truncated():
+    stored = hash_password("  spaced password  ")
+
+    assert verify_password("  spaced password  ", stored) is True
+    assert verify_password("spaced password", stored) is False
+    assert verify_password(" spaced password ", stored) is False
+
+    long_password = "x" * 600 + "A"
+    long_stored = hash_password(long_password)
+    assert verify_password(long_password, long_stored) is True
+    assert verify_password("x" * 600 + "B", long_stored) is False
+
+
+def test_byte_limit_is_exact_for_multibyte_text():
+    # 512 two-byte characters are exactly 1024 bytes and are accepted
+    assert len(("é" * 512).encode("utf-8")) == MAX_PASSWORD_BYTES
+    check_password_input("é" * 512)
+
+    # One more byte is refused before any encoding of a huge text
+    with pytest.raises(InvalidPasswordError):
+        check_password_input("é" * 512 + "a")
+
+
+# ERROR SEMANTICS: only VerifyMismatchError is a wrong password
+
+
+def patch_verify_secret(monkeypatch, error):
+    def failing_verify_secret(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(passwords, "verify_secret", failing_verify_secret)
+
+
+def test_verify_mismatch_error_is_the_only_false(monkeypatch, good_hash):
+    patch_verify_secret(monkeypatch, VerifyMismatchError("mismatch"))
+
+    assert verify_password(PASSWORD, good_hash) is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        VerificationError("backend"),
+        HashingError("backend"),
+        ValueError("backend"),
+        TypeError("backend"),
+        OverflowError("backend"),
+        RuntimeError("backend"),
+        OSError("backend"),
+    ],
+)
+def test_backend_failure_is_not_a_wrong_password(monkeypatch, good_hash, error):
+    patch_verify_secret(monkeypatch, error)
+
+    with pytest.raises(PasswordBackendError) as raised:
+        verify_password(PASSWORD, good_hash)
+
+    assert not isinstance(raised.value, PasswordResourceError)
+    assert str(raised.value) == "password backend failed"
+
+
+def test_memory_error_is_a_resource_failure(monkeypatch, good_hash):
+    patch_verify_secret(monkeypatch, MemoryError("out of memory"))
+
+    with pytest.raises(PasswordResourceError) as raised:
+        verify_password(PASSWORD, good_hash)
+
+    assert isinstance(raised.value, PasswordBackendError)
+    assert str(raised.value) == "password backend resources exhausted"
+
+
+def test_library_invalid_hash_error_is_a_corrupt_hash(monkeypatch, good_hash):
+    patch_verify_secret(monkeypatch, InvalidHashError("corrupt"))
+
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, good_hash)
+
+
+@pytest.mark.parametrize("answer", [False, None, 1, "yes"])
+def test_unexpected_backend_answer_is_a_backend_failure(monkeypatch, good_hash, answer):
+    def odd_verify_secret(*args, **kwargs):
+        return answer
+
+    monkeypatch.setattr(passwords, "verify_secret", odd_verify_secret)
+
+    with pytest.raises(PasswordBackendError):
+        verify_password(PASSWORD, good_hash)
+
+
+def test_backend_errors_carry_no_secret_and_no_chain(monkeypatch, good_hash):
+    patch_verify_secret(monkeypatch, RuntimeError(PASSWORD_MARKER + " " + HASH_MARKER))
+
+    with pytest.raises(PasswordBackendError) as raised:
+        verify_password(PASSWORD, good_hash)
+
+    text = str(raised.value) + repr(raised.value)
+    assert PASSWORD_MARKER not in text
+    assert HASH_MARKER not in text
+    assert raised.value.__context__ is None
+    assert raised.value.__cause__ is None
+
+
+def test_memory_error_carries_no_chain(monkeypatch, good_hash):
+    patch_verify_secret(monkeypatch, MemoryError(PASSWORD_MARKER))
+
+    with pytest.raises(PasswordResourceError) as raised:
+        verify_password(PASSWORD, good_hash)
+
+    assert PASSWORD_MARKER not in str(raised.value) + repr(raised.value)
+    assert raised.value.__context__ is None
+    assert raised.value.__cause__ is None
 
 
 # SECRET LEAKAGE: errors carry fixed messages and no chained exception
@@ -338,6 +571,7 @@ def test_hash_and_verify_emit_no_log_records(caplog, good_hash):
     hash_password(PASSWORD)
     verify_password(PASSWORD, good_hash)
     verify_password(WRONG_PASSWORD, good_hash)
-    verify_password(PASSWORD, "not-a-hash")
+    with pytest.raises(InvalidPasswordHashError):
+        verify_password(PASSWORD, "not-a-hash")
 
     assert len(caplog.records) == 0

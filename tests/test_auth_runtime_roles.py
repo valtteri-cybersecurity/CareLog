@@ -179,6 +179,80 @@ def test_check_detects_ddl_right_of_runtime_role(migrated_cursor, runtime_roles)
         postgres_permissions.check_runtime_permissions(migrated_cursor, role, "auth")
 
 
+# Privileges that a role from a v017 environment could still hold. The v017
+# runtime roles could update and delete the rows that v018 makes append-only.
+APPEND_ONLY_TABLES = (
+    "account_auth_state",
+    "sessions",
+    "session_revocations",
+    "one_time_tokens",
+    "one_time_token_consumptions",
+)
+
+
+def count_forbidden_privileges(cursor, role, capability):
+    # Counts UPDATE and DELETE privileges of the role on the append-only
+    # tables, at table level and on any single column. A DELETE that the
+    # capability is approved for (expiry cleanup) is not counted.
+    approved = postgres_permissions.RUNTIME_CAPABILITIES[capability]
+    count = 0
+    for table in APPEND_ONLY_TABLES:
+        cursor.execute(
+            "SELECT has_table_privilege(%s, %s, 'UPDATE'), "
+            "has_table_privilege(%s, %s, 'DELETE')",
+            (role, table, role, table),
+        )
+        row = cursor.fetchone()
+        if row[0]:
+            count += 1
+        table_approved = approved.get(table, {})
+        if row[1] and "DELETE" not in table_approved:
+            count += 1
+
+        cursor.execute(
+            "SELECT count(*) FROM information_schema.column_privileges "
+            "WHERE grantee = %s AND table_name = %s AND privilege_type = 'UPDATE'",
+            (role, table),
+        )
+        count += cursor.fetchone()[0]
+    return count
+
+
+@pytest.mark.parametrize("capability", CAPABILITIES)
+def test_grant_removes_update_and_delete_left_from_an_older_environment(
+    migrated_cursor, runtime_roles, capability
+):
+    owner, create_role = runtime_roles
+    role, connect_as_role = create_role(capability)
+    user = sql.Identifier(role)
+
+    # Simulate a role of a v017 environment that was upgraded to v018
+    for table in APPEND_ONLY_TABLES:
+        migrated_cursor.execute(
+            sql.SQL("GRANT UPDATE, DELETE ON TABLE {} TO {}").format(sql.Identifier(table), user)
+        )
+    assert count_forbidden_privileges(migrated_cursor, role, capability) > 0
+
+    # The check refuses the leftover privileges
+    with pytest.raises(RuntimeError, match="excessive privilege"):
+        postgres_permissions.check_runtime_permissions(migrated_cursor, role, capability)
+
+    # The approved grant process removes them, and the check then passes
+    postgres_permissions.grant_runtime_permissions(migrated_cursor, role, owner, capability)
+    postgres_permissions.check_runtime_permissions(migrated_cursor, role, capability)
+    assert count_forbidden_privileges(migrated_cursor, role, capability) == 0
+
+
+def test_runtime_roles_never_hold_update_or_delete_on_append_only_tables(
+    migrated_cursor, runtime_roles
+):
+    owner, create_role = runtime_roles
+
+    for capability in CAPABILITIES:
+        role, connect_as_role = create_role(capability)
+        assert count_forbidden_privileges(migrated_cursor, role, capability) == 0
+
+
 # AUTH ROLE
 
 

@@ -1,9 +1,8 @@
-"""Argon2id password hashing and verification (SEC-14).
+"""Argon2id password hashing and verification (SEC-14, hardened in SEC-15).
 
-This module only hashes and verifies. The password policy (minimum length,
-composition, breach checks and Unicode normalisation) belongs to SEC-15. No
-normalisation is applied here: the password is encoded to UTF-8 exactly as it
-was given.
+This module only hashes and verifies. The policy for NEW passwords (minimum
+length, blocklist) lives in password_policy.py. No normalisation is applied
+here: the password is encoded to UTF-8 exactly as it was given.
 
 Stored hashes use the PHC string format of Argon2id version 19:
 
@@ -13,17 +12,31 @@ The salt is always created here from the secure random source of the operating
 system. A caller can never supply one.
 
 A stored hash is untrusted input. verify_password parses it with a strict
-parser and checks every parameter against fixed bounds BEFORE any Argon2
-computation, so a manipulated hash cannot force a large memory or time use. A
-hash with weaker parameters than the current policy, but inside the bounds, is
-still verified, so that needs_rehash can ask for an upgrade after a successful
+parser BEFORE any Argon2 computation. Only the exact parameter profiles in
+APPROVED_PROFILES are accepted, with the exact salt and output sizes of new
+hashes, so a manipulated hash cannot force a large memory or time use and a
+weak profile is never verified. A hash of another approved profile still
+verifies, so that needs_rehash can ask for an upgrade after a successful
 login.
 
 Error contract:
 
-    verify_password         returns True or False and never raises
-    hash_password           raises PasswordServiceError subclasses
-    needs_rehash            raises InvalidPasswordHashError for a bad hash
+    verify_password   True   only for a correct password
+                      False  ONLY when the library reports VerifyMismatchError
+                      raises InvalidPasswordError         unusable password
+                      raises InvalidPasswordHashError     malformed, corrupt or
+                                                          unapproved hash
+                      raises PasswordResourceError        Python MemoryError
+                      raises PasswordBackendError         any other backend
+                                                          failure, including
+                                                          an allocation failure
+                                                          inside libargon2
+                                                          (VerificationError)
+    hash_password     raises PasswordServiceError subclasses
+    needs_rehash      raises InvalidPasswordHashError for a bad hash
+
+A failure is never a wrong password and never a success, so every error path
+is fail-closed. The caller maps the errors to one external answer.
 
 All messages are fixed strings. They never contain a password, a hash, a salt
 or any other input. Exceptions are raised outside of except blocks, so they
@@ -43,13 +56,17 @@ import os
 from dataclasses import dataclass
 
 from argon2.exceptions import Argon2Error
+from argon2.exceptions import InvalidHashError
+from argon2.exceptions import VerifyMismatchError
 from argon2.low_level import Type
 from argon2.low_level import hash_secret
 from argon2.low_level import verify_secret
 
 # The errors that the Argon2 library can raise while hashing or verifying.
 # They are listed by name on purpose: a broad "except Exception" is not allowed
-# in the security modules. MemoryError and OSError cover a failed allocation.
+# in the security modules. MemoryError is handled on its own, because it means
+# resource exhaustion. Argon2Error also covers VerificationError and
+# HashingError.
 LIBRARY_ERRORS = (
     Argon2Error,
     ValueError,
@@ -59,32 +76,39 @@ LIBRARY_ERRORS = (
     MemoryError,
     OSError,
 )
+BACKEND_ERRORS = (
+    Argon2Error,
+    ValueError,
+    TypeError,
+    OverflowError,
+    RuntimeError,
+    OSError,
+)
 
-# Approved minimum of the hashing profile. A configuration cannot go below it.
+# Approved minimum of the hashing profile (SEC-14). It is the default and the
+# security floor: no profile below it is ever created or verified.
 MINIMUM_MEMORY_COST_KIB = 19456
 MINIMUM_TIME_COST = 2
 MINIMUM_PARALLELISM = 1
 
-# Maximum of a configured profile. This bounds the cost of one hash operation.
+# The only approved (memory KiB, time cost, parallelism) profiles. They are
+# used for new hashes and for verification of stored hashes. The second one is
+# the RFC 9106 second recommended profile. A new profile needs a reviewed
+# change here. Every profile has at least the SEC-14 floor above.
+APPROVED_PROFILES = (
+    (19456, 2, 1),
+    (65536, 3, 4),
+)
+
+# Upper bounds of the approved profiles. They are used only for documentation
+# and for tests: a stored hash must match an approved profile exactly.
 MAXIMUM_MEMORY_COST_KIB = 65536
-MAXIMUM_TIME_COST = 6
+MAXIMUM_TIME_COST = 3
 MAXIMUM_PARALLELISM = 4
 
-# Acceptance bounds for a stored hash. They are wider than the policy on the
-# weak side, so that older hashes still verify and can be upgraded.
-MIN_VERIFY_MEMORY_KIB = 8
-MAX_VERIFY_MEMORY_KIB = 65536
-MIN_VERIFY_TIME_COST = 1
-MAX_VERIFY_TIME_COST = 10
-MIN_VERIFY_PARALLELISM = 1
-MAX_VERIFY_PARALLELISM = 4
 MAX_ENCODED_HASH_LENGTH = 255
-MIN_SALT_BYTES = 8
-MAX_SALT_BYTES = 64
-MIN_HASH_BYTES = 16
-MAX_HASH_BYTES = 64
 
-# Output sizes of new hashes.
+# Output sizes of new hashes. A stored hash must have exactly these sizes.
 SALT_BYTES = 16
 HASH_BYTES = 32
 
@@ -104,6 +128,15 @@ CONFIG_ERROR = "invalid password hashing configuration"
 INVALID_PASSWORD_ERROR = "invalid password input"
 INVALID_PASSWORD_HASH_ERROR = "invalid password hash"
 HASHING_ERROR = "password hashing failed"
+BACKEND_ERROR = "password backend failed"
+RESOURCE_ERROR = "password backend resources exhausted"
+
+# Internal results of one library verification.
+OUTCOME_MATCH = "match"
+OUTCOME_MISMATCH = "mismatch"
+OUTCOME_CORRUPT = "corrupt"
+OUTCOME_RESOURCE = "resource"
+OUTCOME_BACKEND = "backend"
 
 
 class PasswordServiceError(Exception):
@@ -122,13 +155,36 @@ class InvalidPasswordHashError(PasswordServiceError):
     """The stored hash is malformed or outside the accepted bounds."""
 
 
-class PasswordHashingError(PasswordServiceError):
+class PasswordBackendError(PasswordServiceError):
+    """The cryptographic backend failed. This is not a wrong password."""
+
+
+class PasswordResourceError(PasswordBackendError):
+    """The backend ran out of memory or a similar resource."""
+
+
+class PasswordHashingError(PasswordBackendError):
     """The hashing library failed unexpectedly."""
 
 
 def _is_plain_int(value: object) -> bool:
     """Return True for an int that is not a bool."""
     return type(value) is int
+
+
+def _is_approved_profile(
+    memory_cost_kib: int, time_cost: int, parallelism: int
+) -> bool:
+    """Return True when the values are exactly one approved profile."""
+    for profile in APPROVED_PROFILES:
+        if profile[0] != memory_cost_kib:
+            continue
+        if profile[1] != time_cost:
+            continue
+        if profile[2] != parallelism:
+            continue
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -147,17 +203,9 @@ class PasswordHashingConfig:
             valid = False
         elif not _is_plain_int(self.parallelism):
             valid = False
-        elif self.memory_cost_kib < MINIMUM_MEMORY_COST_KIB:
-            valid = False
-        elif self.memory_cost_kib > MAXIMUM_MEMORY_COST_KIB:
-            valid = False
-        elif self.time_cost < MINIMUM_TIME_COST:
-            valid = False
-        elif self.time_cost > MAXIMUM_TIME_COST:
-            valid = False
-        elif self.parallelism < MINIMUM_PARALLELISM:
-            valid = False
-        elif self.parallelism > MAXIMUM_PARALLELISM:
+        elif not _is_approved_profile(
+            self.memory_cost_kib, self.time_cost, self.parallelism
+        ):
             valid = False
 
         # Raise here, outside of any except block.
@@ -217,29 +265,59 @@ def hash_password(
     return encoded_bytes.decode("ascii")
 
 
+def check_password_input(password: object) -> None:
+    """Raise InvalidPasswordError for a password that cannot be used.
+
+    It applies the input rules of hash and verify and starts no Argon2 work.
+    """
+    if _encode_password(password) is None:
+        raise InvalidPasswordError(INVALID_PASSWORD_ERROR)
+
+
 def verify_password(password: str, encoded_hash: str) -> bool:
-    """Return True only for a correct password and a valid in-bounds hash."""
+    """Return True for a correct password, False only for a wrong one.
+
+    False means that the library reported VerifyMismatchError and nothing
+    else. Every other problem raises a typed error (see the error contract in
+    the module text), so a failure can never look like a wrong password or a
+    success. The password and the hash are checked before any Argon2 work.
+    """
     password_bytes = _encode_password(password)
     if password_bytes is None:
-        return False
+        raise InvalidPasswordError(INVALID_PASSWORD_ERROR)
 
     parsed = _parse_encoded_hash(encoded_hash)
     if parsed is None:
-        return False
+        raise InvalidPasswordHashError(INVALID_PASSWORD_HASH_ERROR)
 
-    # All checks passed, so the original text is now safe to hand over.
-    matched = False
+    # All checks passed, so the original text is now safe to hand over. Only
+    # the outcome is recorded inside the except blocks. The errors are raised
+    # below, so the library error stays out of the exception chain.
+    outcome = OUTCOME_BACKEND
     try:
         matched = verify_secret(
             encoded_hash.encode("ascii"), password_bytes, Type.ID
         )
-    except LIBRARY_ERRORS:
-        # A mismatch and every expected library error give the same answer.
-        matched = False
+        if matched is True:
+            outcome = OUTCOME_MATCH
+    except VerifyMismatchError:
+        outcome = OUTCOME_MISMATCH
+    except InvalidHashError:
+        outcome = OUTCOME_CORRUPT
+    except MemoryError:
+        outcome = OUTCOME_RESOURCE
+    except BACKEND_ERRORS:
+        outcome = OUTCOME_BACKEND
 
-    if matched is True:
+    if outcome == OUTCOME_MATCH:
         return True
-    return False
+    if outcome == OUTCOME_MISMATCH:
+        return False
+    if outcome == OUTCOME_CORRUPT:
+        raise InvalidPasswordHashError(INVALID_PASSWORD_HASH_ERROR)
+    if outcome == OUTCOME_RESOURCE:
+        raise PasswordResourceError(RESOURCE_ERROR)
+    raise PasswordBackendError(BACKEND_ERROR)
 
 
 def needs_rehash(
@@ -300,7 +378,7 @@ def _parse_encoded_hash(encoded_hash: object) -> _ParsedHash | None:
     """Return the checked values of an Argon2id hash or None.
 
     This runs before any Argon2 computation. It checks the exact format, the
-    cost bounds and the sizes of salt and hash.
+    approved cost profile and the sizes of salt and hash.
     """
     if type(encoded_hash) is not str:
         return None
@@ -336,36 +414,21 @@ def _parse_encoded_hash(encoded_hash: object) -> _ParsedHash | None:
     time_cost = cost_values[1]
     parallelism = cost_values[2]
 
-    if memory_cost_kib < MIN_VERIFY_MEMORY_KIB:
-        return None
-    if memory_cost_kib > MAX_VERIFY_MEMORY_KIB:
-        return None
-    if time_cost < MIN_VERIFY_TIME_COST:
-        return None
-    if time_cost > MAX_VERIFY_TIME_COST:
-        return None
-    if parallelism < MIN_VERIFY_PARALLELISM:
-        return None
-    if parallelism > MAX_VERIFY_PARALLELISM:
-        return None
-    # Argon2 needs at least 8 KiB of memory for each lane.
-    if memory_cost_kib < 8 * parallelism:
+    # Only an exactly approved profile is accepted, so memory, time and
+    # parallelism of a manipulated hash can never exceed the approved cost.
+    if not _is_approved_profile(memory_cost_kib, time_cost, parallelism):
         return None
 
     salt = _decode_unpadded_base64(parts[4])
     if salt is None:
         return None
-    if len(salt) < MIN_SALT_BYTES:
-        return None
-    if len(salt) > MAX_SALT_BYTES:
+    if len(salt) != SALT_BYTES:
         return None
 
     hash_value = _decode_unpadded_base64(parts[5])
     if hash_value is None:
         return None
-    if len(hash_value) < MIN_HASH_BYTES:
-        return None
-    if len(hash_value) > MAX_HASH_BYTES:
+    if len(hash_value) != HASH_BYTES:
         return None
 
     return _ParsedHash(
