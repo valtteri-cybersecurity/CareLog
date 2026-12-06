@@ -49,7 +49,7 @@ AUTH_TABLES = (
     "admin_guard",
 )
 
-CAPABILITIES = ("auth", "identity", "auth_maintenance", "mfa")
+CAPABILITIES = ("auth", "identity", "auth_maintenance", "mfa", "rate_limit", "rate_limit_maintenance")
 
 
 @pytest.fixture
