@@ -25,6 +25,25 @@ class ReportEngine:
     def analyze(self, observations, window=3, forecast_period=None):
         return analyze_observations(observations, window, forecast_period)
 
+    def generate_preferred(self, request, resolved, now, history_periods=()):
+        from carelog.reporting.preference_resolution import generate_preferred
+
+        return generate_preferred(self, request, resolved, now, history_periods)
+
+    def make_preferred_request(self, actor_user_id, resolved, now, anchor=None,
+                               start_date=None, end_date=None):
+        from carelog.reporting.periods import make_period
+        from carelog.reporting.preference_resolution import ResolvedPreferences
+        from carelog.reporting.preferences import ReportPreferences
+
+        if type(resolved) is not ResolvedPreferences or type(resolved.values) is not ReportPreferences:
+            raise ValueError("Resolved preferences are required")
+        resolved.values.__post_init__()
+        period = make_period(resolved.values.default_period, now, anchor, start_date, end_date)
+        request = ReportRequest(actor_user_id, period)
+        self._validate_request(request)
+        return request
+
     def generate_insights(self, request, history_periods=(), goals=(), config=None, now=None):
         from carelog.reporting.insights import generate_insights
 
