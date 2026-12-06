@@ -8,14 +8,18 @@ def select_session(cursor: Cursor, token_digest: bytes) -> dict | None:
     # Used by the "auth" database capability.
     # The digest is only used to find the row and is not returned. The
     # service decides whether the session is still valid.
+    # revoked_at comes from the revocation marker of the session, or is
+    # None if the session was not revoked.
     # Returns None if no session has this digest.
     execute_auth_statement(
         cursor,
         """
-        SELECT id, user_id, auth_generation, assurance_level,
-               created_at, expires_at, revoked_at
-        FROM sessions
-        WHERE token_digest = %s
+        SELECT s.id, s.user_id, s.auth_generation, s.assurance_level,
+               s.created_at, s.expires_at, r.revoked_at
+        FROM sessions AS s
+        LEFT JOIN session_revocations AS r
+          ON r.session_id = s.id
+        WHERE s.token_digest = %s
         """,
         (token_digest,)
     )

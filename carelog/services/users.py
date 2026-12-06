@@ -1,6 +1,7 @@
 from psycopg import errors
 
 from carelog.database.postgres_connection import get_postgres_connection
+from carelog.database.repositories.bump_auth_generation import bump_auth_generation
 from carelog.database.repositories.count_other_active_admins import (
     count_other_active_admins,
 )
@@ -34,9 +35,10 @@ from carelog.services.user_validation import (
 # passwords, external sign-in, MFA and sessions belong to a later security
 # layer, which uses users.id as the permanent account identifier.
 #
-# Future sessions: the role and is_active are now read from the database on
-# every operation. When server side sessions are added, a role change or a
-# deactivation must also revoke the sessions of that account.
+# Sessions: the role and is_active are read from the database on every
+# operation. A role change or a deactivation also appends a new generation
+# to the authorization ledger in the same transaction, so the sessions of
+# the account that were created with an older generation stop validating.
 
 
 def validate_role(role: str) -> str:
@@ -333,6 +335,13 @@ def update_user(actor_user_id: int, user_id: int, changes: dict) -> bool:
 
             raise DuplicateEmailError("Email is already in use") from None
 
+        # A role change signs the account out everywhere: the new
+        # generation is appended in the same transaction as the change.
+        # Changes of the email or the name, or a role given again, do not
+        # need it.
+        if updated and "role" in changes and changes["role"] != user["role"]:
+            bump_auth_generation(cursor, user_id)
+
         connection.commit()
 
         return updated
@@ -358,8 +367,8 @@ def deactivate_user(actor_user_id: int, user_id: int) -> bool:
     #
     # The account and its visits, trips, expenses, notes and audit columns
     # are kept. get_active_user() rejects the user from the next operation
-    # on. Future server side sessions of the account will also have to be
-    # revoked here.
+    # on. The sessions of the account stop validating through the
+    # generation bump below, which is made in the same transaction.
 
     validate_user_id(actor_user_id)
     validate_target_user_id(user_id)
@@ -389,6 +398,11 @@ def deactivate_user(actor_user_id: int, user_id: int) -> bool:
         check_another_active_admin(cursor, user)
 
         deactivate_user_record(cursor, user_id)
+
+        # Only an account that was active gets a new generation, so
+        # repeating the request changes nothing.
+        if user["is_active"]:
+            bump_auth_generation(cursor, user_id)
 
         connection.commit()
 

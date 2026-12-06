@@ -7,6 +7,7 @@ from psycopg import sql
 
 from carelog.database import postgres_permissions
 from carelog.database.repositories.advance_auth_generation import advance_auth_generation
+from carelog.database.repositories.auth_statement import AuthStatementError
 from carelog.database.repositories.consume_one_time_token import consume_one_time_token
 from carelog.database.repositories.delete_expired_auth_records import (
     delete_expired_auth_records,
@@ -274,7 +275,13 @@ def test_identity_role_can_run_its_statements(migrated_cursor, runtime_roles):
         assert select_external_identity(
             cursor, "https://issuer.test.example", "identity-role"
         )["user_id"] == user_id
-        assert advance_auth_generation(cursor, user_id, 1) == 2
+
+        # v018: identity may read the generation but not append one. Only
+        # the auth capability advances it.
+        with pytest.raises(AuthStatementError) as error:
+            advance_auth_generation(cursor, user_id, 1)
+
+        assert error.value.sqlstate == psycopg.errors.InsufficientPrivilege.sqlstate
 
 
 def test_identity_role_cannot_read_credentials_sessions_or_tokens(migrated_cursor, runtime_roles):
@@ -352,7 +359,7 @@ def test_auth_maintenance_role_cannot_read_digests_or_write(migrated_cursor, run
         )
         assert_postgres_error(
             cursor, psycopg.errors.InsufficientPrivilege,
-            "UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP",
+            "UPDATE sessions SET expires_at = CURRENT_TIMESTAMP",
         )
         assert_postgres_error(
             cursor, psycopg.errors.InsufficientPrivilege,

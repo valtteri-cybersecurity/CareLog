@@ -86,7 +86,8 @@ def test_account_auth_state_accepts_valid_row(migrated_cursor):
     assert migrated_cursor.fetchone() == (1,)
 
 
-def test_account_auth_state_rejects_second_row_per_user(migrated_cursor):
+def test_account_auth_state_rejects_second_row_with_same_generation(migrated_cursor):
+    # v018: the ledger has one row per generation, not one row per user
     user_id = insert_user(migrated_cursor)
     insert_auth_state(migrated_cursor, user_id)
 
@@ -97,6 +98,23 @@ def test_account_auth_state_rejects_second_row_per_user(migrated_cursor):
         (user_id,),
     )
     assert count_rows(migrated_cursor, "account_auth_state") == 1
+
+
+def test_account_auth_state_accepts_next_generation_for_same_user(migrated_cursor):
+    user_id = insert_user(migrated_cursor)
+    insert_auth_state(migrated_cursor, user_id)
+
+    migrated_cursor.execute(
+        "INSERT INTO account_auth_state (user_id, auth_generation) VALUES (%s, 2)",
+        (user_id,),
+    )
+
+    migrated_cursor.execute(
+        "SELECT MAX(auth_generation) FROM account_auth_state WHERE user_id = %s",
+        (user_id,),
+    )
+    assert migrated_cursor.fetchone() == (2,)
+    assert count_rows(migrated_cursor, "account_auth_state") == 2
 
 
 def test_account_auth_state_rejects_zero_generation(migrated_cursor):
@@ -274,10 +292,12 @@ def test_sessions_rejects_bad_generation_assurance_or_expiry(
     assert count_rows(migrated_cursor, "sessions") == 0
 
 
-def test_sessions_rejects_revoked_before_creation(migrated_cursor):
+def test_sessions_has_no_revoked_at_column(migrated_cursor):
+    # v018 replaced the flag column by a revocation marker row. A session
+    # cannot carry a revocation time, so none can be written into it.
     user_id = insert_user(migrated_cursor)
 
-    with pytest.raises(psycopg.errors.CheckViolation):
+    with pytest.raises(psycopg.errors.UndefinedColumn):
         migrated_cursor.execute(
             "INSERT INTO sessions (user_id, token_digest, auth_generation, "
             "assurance_level, created_at, expires_at, revoked_at) "
@@ -355,10 +375,11 @@ def test_one_time_tokens_rejects_expiry_not_after_issue(migrated_cursor):
     assert count_rows(migrated_cursor, "one_time_tokens") == 0
 
 
-def test_one_time_tokens_rejects_consumed_before_issue(migrated_cursor):
+def test_one_time_tokens_has_no_consumed_at_column(migrated_cursor):
+    # v018 replaced the flag column by a consumption marker row.
     user_id = insert_user(migrated_cursor)
 
-    with pytest.raises(psycopg.errors.CheckViolation):
+    with pytest.raises(psycopg.errors.UndefinedColumn):
         migrated_cursor.execute(
             "INSERT INTO one_time_tokens (user_id, purpose, token_digest, "
             "issued_at, expires_at, consumed_at) "
