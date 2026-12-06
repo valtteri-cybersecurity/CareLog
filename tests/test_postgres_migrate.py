@@ -34,7 +34,7 @@ from tests.postgres_helpers import (
 )
 
 
-EXPECTED_VERSIONS = set(range(1, 19))
+EXPECTED_VERSIONS = set(range(1, 20))
 
 # The versions before the authentication tables of v017
 VERSIONS_UNTIL_V016 = set(range(1, 17))
@@ -314,6 +314,16 @@ def test_run_migrations_creates_business_constraints(postgres_cursor, migration_
         ("password_credentials", "chk_password_credentials_argon2id"),
     }
 
+    # v019: the rate limit counters and the capacity slots
+    expected |= {
+        ("rate_limit_counters", "chk_rate_limit_counters_bucket_id"),
+        ("rate_limit_counters", "chk_rate_limit_counters_count"),
+        ("auth_capacity_slots", "chk_auth_capacity_slots_pool"),
+        ("auth_capacity_slots", "chk_auth_capacity_slots_number"),
+        ("auth_capacity_slots", "chk_auth_capacity_slots_lease_id"),
+        ("auth_capacity_slots", "chk_auth_capacity_slots_state"),
+    }
+
     assert constraints == expected
 
 
@@ -373,6 +383,7 @@ def test_run_migrations_creates_foreign_key_indexes(postgres_cursor, migration_d
         ("external_identities", "idx_external_identities_user_id"),
         ("one_time_tokens", "idx_one_time_tokens_expires_at"),
         ("one_time_tokens", "idx_one_time_tokens_user_id"),
+        ("rate_limit_counters", "idx_rate_limit_counters_expires_at"),
         ("sessions", "idx_sessions_expires_at"),
         ("sessions", "idx_sessions_user_id"),
         ("trips", "idx_trips_client_id"),

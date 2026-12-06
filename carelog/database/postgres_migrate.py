@@ -22,10 +22,14 @@ from carelog.database.postgres_migrations import (
     v016_user_without_password,
     v017_authentication,
     v018_auth_integrity,
+    v019_rate_limiting,
 )
 from carelog.database.postgres_migrations.v017_authentication import AUTH_TABLES
 from carelog.database.postgres_migrations.v018_auth_integrity import (
     AUTH_INTEGRITY_TABLES,
+)
+from carelog.database.postgres_migrations.v019_rate_limiting import (
+    RATE_LIMIT_TABLES,
 )
 
 
@@ -51,6 +55,7 @@ MIGRATIONS = [
     (16, None, v016_user_without_password.upgrade),
     (17, AUTH_TABLES, v017_authentication.upgrade),
     (18, AUTH_INTEGRITY_TABLES, v018_auth_integrity.upgrade),
+    (19, RATE_LIMIT_TABLES, v019_rate_limiting.upgrade),
 ]
 
 
@@ -208,6 +213,23 @@ EXPECTED_COLUMNS = {
         ("id", "bigint", "NO", None),
         ("token_id", "bigint", "NO", None),
         ("consumed_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    # The tables of migration v019. Keep these consistent with
+    # v019_rate_limiting.py.
+    "rate_limit_counters": [
+        ("id", "bigint", "NO", None),
+        ("bucket_id", "bytea", "NO", None),
+        ("attempt_count", "integer", "NO", None),
+        ("expires_at", "timestamp without time zone", "NO", None),
+        ("created_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "auth_capacity_slots": [
+        ("id", "bigint", "NO", None),
+        ("pool", "text", "NO", None),
+        ("slot_number", "integer", "NO", None),
+        ("lease_id", "bytea", "YES", None),
+        ("leased_at", "timestamp without time zone", "YES", None),
+        ("expires_at", "timestamp without time zone", "YES", None),
     ],
 }
 
@@ -369,6 +391,13 @@ EXPECTED_INDEXES = {
     ],
     "one_time_token_consumptions": [
         (18, "uq_one_time_token_consumptions_token_id", True, ["token_id"]),
+    ],
+    "rate_limit_counters": [
+        (19, "idx_rate_limit_counters_expires_at", False, ["expires_at"]),
+        (19, "uq_rate_limit_counters_bucket_id", True, ["bucket_id"]),
+    ],
+    "auth_capacity_slots": [
+        (19, "uq_auth_capacity_slots_pool_slot", True, ["pool", "slot_number"]),
     ],
 }
 
@@ -579,6 +608,33 @@ EXPECTED_CHECKS = {
             "password_credentials",
             "chk_password_credentials_argon2id",
         ): "verifier_format <> 'argon2id' OR left(verifier, 10) = '$argon2id$'",
+    },
+    19: {
+        (
+            "rate_limit_counters",
+            "chk_rate_limit_counters_bucket_id",
+        ): "octet_length(bucket_id) = 32",
+        ("rate_limit_counters", "chk_rate_limit_counters_count"): "attempt_count >= 1",
+        (
+            "auth_capacity_slots",
+            "chk_auth_capacity_slots_pool",
+        ): "pool = ANY (ARRAY['argon2id_standard', 'argon2id_strong'])",
+        (
+            "auth_capacity_slots",
+            "chk_auth_capacity_slots_number",
+        ): "slot_number >= 1 AND slot_number <= 32",
+        (
+            "auth_capacity_slots",
+            "chk_auth_capacity_slots_lease_id",
+        ): "lease_id IS NULL OR octet_length(lease_id) = 16",
+        (
+            "auth_capacity_slots",
+            "chk_auth_capacity_slots_state",
+        ): (
+            "(lease_id IS NULL AND leased_at IS NULL AND expires_at IS NULL) "
+            "OR (lease_id IS NOT NULL AND leased_at IS NOT NULL "
+            "AND expires_at IS NOT NULL AND expires_at > leased_at)"
+        ),
     },
 }
 

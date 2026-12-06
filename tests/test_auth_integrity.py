@@ -48,7 +48,7 @@ FUTURE = datetime(2099, 1, 1)
 PAST = datetime(2000, 1, 1)
 EARLIER = datetime(1999, 1, 1)
 
-CAPABILITIES = ("auth", "identity", "auth_maintenance", "mfa")
+CAPABILITIES = ("auth", "identity", "auth_maintenance", "mfa", "rate_limit", "rate_limit_maintenance")
 THREAD_COUNT = 8
 ARGON2ID_VERIFIER = "$argon2id$v=19$m=19456,t=2,p=1$" + "A" * 22 + "$" + "A" * 43
 

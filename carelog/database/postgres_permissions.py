@@ -535,6 +535,21 @@ ONE_TIME_TOKENS_COLUMNS = (
 )
 ONE_TIME_TOKEN_CONSUMPTIONS_COLUMNS = ("id", "token_id", "consumed_at")
 ADMIN_GUARD_COLUMNS = ("id", "guard_version")
+RATE_LIMIT_COUNTERS_COLUMNS = (
+    "id",
+    "bucket_id",
+    "attempt_count",
+    "expires_at",
+    "created_at",
+)
+AUTH_CAPACITY_SLOTS_COLUMNS = (
+    "id",
+    "pool",
+    "slot_number",
+    "lease_id",
+    "leased_at",
+    "expires_at",
+)
 
 RUNTIME_CAPABILITIES = {
     # Sessions, password credentials and one-time tokens.
@@ -612,6 +627,32 @@ RUNTIME_CAPABILITIES = {
             "DELETE": True,
         },
         "one_time_tokens": {
+            "SELECT": ("id", "expires_at"),
+            "DELETE": True,
+        },
+    },
+    # Distributed rate limiting and the limit of concurrent heavy
+    # authentication operations (SEC-19). This account reads and writes only
+    # these two tables. It cannot read any account, credential or session
+    # data, and the accounts of the other capabilities cannot touch these
+    # tables. A counter is created or counted up, never lowered or removed
+    # here: its UPDATE is limited to attempt_count and the SQL of the
+    # repository only adds one. A capacity slot is a fixed row, so there is
+    # no INSERT and no DELETE: a lease is taken and given back with UPDATE.
+    "rate_limit": {
+        "rate_limit_counters": {
+            "SELECT": RATE_LIMIT_COUNTERS_COLUMNS,
+            "INSERT": ("bucket_id", "attempt_count", "expires_at"),
+            "UPDATE": ("attempt_count",),
+        },
+        "auth_capacity_slots": {
+            "SELECT": AUTH_CAPACITY_SLOTS_COLUMNS,
+            "UPDATE": ("lease_id", "leased_at", "expires_at"),
+        },
+    },
+    # Removal of counters of ended windows. It can see only the expiry time.
+    "rate_limit_maintenance": {
+        "rate_limit_counters": {
             "SELECT": ("id", "expires_at"),
             "DELETE": True,
         },
