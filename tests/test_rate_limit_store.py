@@ -1868,30 +1868,67 @@ def test_concurrent_takeovers_of_one_expired_lease_leave_one_winner(rl_env):
     check_slot_capacity(rl_env.cursor, POOL, 1, requests, outcomes)
 
 
-def test_release_racing_a_takeover_never_frees_the_new_holder(rl_env):
+def test_release_after_a_takeover_never_frees_the_new_holder(rl_env):
+    # Order 1: the new reservation takes over the expired lease first. The late
+    # release of the old lease_id must not touch the slot of the new holder.
     store = make_store(rl_env)
     late = NOW + timedelta(seconds=31)
+    old_account = make_counter("order1-old", policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)
+    new_account = make_counter("order1-new", policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)
+    old = make_request([old_account], slots=1, lease_seconds=30)
+    new = make_request([new_account], slots=1, now=late)
+    assert store.reserve(old).kind == STORE_ALLOWED
 
-    for index in range(5):
-        old = make_request(
-            [make_counter("race-old-%d" % index, policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)],
-            slots=1,
-            lease_seconds=30,
-        )
-        assert store.reserve(old).kind == STORE_ALLOWED
-        new = make_request(
-            [make_counter("race-new-%d" % index, policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)],
-            slots=1,
-            now=late,
-        )
+    assert store.reserve(new).kind == STORE_ALLOWED
+    assert store.release(POOL, old.lease_id) is None
 
-        results = run_actions([partial(store.release, POOL, old.lease_id), partial(store.reserve, new)])
+    assert read_leases(rl_env.cursor, POOL) == [new.lease_id]
+    assert read_count(rl_env.cursor, old_account.bucket_id) == 1
+    assert read_count(rl_env.cursor, new_account.bucket_id) == 1
+    other = make_request([make_counter("order1-other", policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)], slots=1, now=late)
+    assert store.reserve(other).kind == STORE_CAPACITY_FULL
+    assert read_leases(rl_env.cursor, POOL) == [new.lease_id]
+    store.release(POOL, new.lease_id)
+    assert read_leases(rl_env.cursor, POOL) == []
 
-        assert results[0] is None
-        assert isinstance(results[1], StoreDecision)
-        assert results[1].kind == STORE_ALLOWED
-        assert read_leases(rl_env.cursor, POOL) == [new.lease_id]
-        store.release(POOL, new.lease_id)
+
+def test_reservation_during_an_open_release_is_refused_and_succeeds_after_it(rl_env):
+    # Order 2: the release of the old lease locks the slot row first and its
+    # transaction stays open. SKIP LOCKED makes the concurrent reservation
+    # skip that row, so it is refused as capacity_full and writes nothing.
+    # After the release is committed the same reservation must succeed.
+    store = make_store(rl_env)
+    late = NOW + timedelta(seconds=31)
+    old_account = make_counter("order2-old", policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)
+    new_account = make_counter("order2-new", policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)
+    old = make_request([old_account], slots=1, lease_seconds=30)
+    new = make_request([new_account], slots=1, now=late)
+    assert store.reserve(old).kind == STORE_ALLOWED
+
+    releaser = rl_env.connect_as_rate_limit()
+    try:
+        with releaser.cursor() as releaser_cursor:
+            assert release_capacity_slot(releaser_cursor, POOL, old.lease_id) is True
+
+            refused = store.reserve(new)
+            assert refused.kind == STORE_CAPACITY_FULL
+            assert read_count(rl_env.cursor, new_account.bucket_id) == 0
+            assert read_leases(rl_env.cursor, POOL) == [old.lease_id]
+
+            releaser.commit()
+    finally:
+        releaser.close()
+
+    assert read_leases(rl_env.cursor, POOL) == []
+    assert store.reserve(new).kind == STORE_ALLOWED
+    assert read_leases(rl_env.cursor, POOL) == [new.lease_id]
+    assert read_count(rl_env.cursor, old_account.bucket_id) == 1
+    assert read_count(rl_env.cursor, new_account.bucket_id) == 1
+    other = make_request([make_counter("order2-other", policy.DIMENSION_ACCOUNT, 100, END_OF_HOUR)], slots=1, now=late)
+    assert store.reserve(other).kind == STORE_CAPACITY_FULL
+    assert read_leases(rl_env.cursor, POOL) == [new.lease_id]
+    store.release(POOL, new.lease_id)
+    assert read_leases(rl_env.cursor, POOL) == []
 
 
 def test_release_waits_at_most_the_lock_timeout_for_a_locked_slot(rl_env):
