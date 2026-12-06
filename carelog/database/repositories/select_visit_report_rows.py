@@ -9,7 +9,8 @@ def select_visit_report_rows(
     cursor: Cursor,
     start_date: date,
     end_date: date,
-    owner_user_id: int | None = None
+    owner_user_id: int | None = None,
+    summary_only: bool = False
 ) -> list[dict]:
 
     # One aggregated row for every worker, service and client that has
@@ -76,6 +77,15 @@ def select_visit_report_rows(
             CROSS JOIN period
         )
         SELECT
+            (SELECT COUNT(DISTINCT client_id) FROM classified
+                WHERE in_period AND status = 'completed') AS unique_client_count,
+            COALESCE(SUM(v.duration_minutes) FILTER (
+                WHERE v.in_period AND v.status = 'completed'
+                    AND v.service_value IS NOT NULL
+            ), 0) AS value_duration_minutes,
+    """
+    if not summary_only:
+        sql += """
             v.user_id,
             u.display_name AS worker_name,
             v.service_id,
@@ -83,6 +93,8 @@ def select_visit_report_rows(
             v.client_id,
             c.first_name || ' ' || c.last_name AS client_name,
             c.archived_at IS NOT NULL AS client_archived,
+        """
+    sql += """
             COUNT(*) FILTER (
                 WHERE v.in_period AND v.status = 'completed'
             ) AS completed_visit_count,
@@ -127,15 +139,20 @@ def select_visit_report_rows(
                     AND v.service_value IS NULL
             ) AS completed_visits_without_value
         FROM classified AS v
-        JOIN users AS u ON u.id = v.user_id
-        JOIN services AS s ON s.id = v.service_id
-        JOIN clients AS c ON c.id = v.client_id
-        WHERE v.in_period OR v.partial_week
-        GROUP BY
-            v.user_id, u.display_name, v.service_id, s.name,
-            v.client_id, c.first_name, c.last_name, c.archived_at
-        ORDER BY v.user_id, v.service_id, v.client_id
     """
+    if summary_only:
+        sql += " WHERE v.in_period OR v.partial_week "
+    else:
+        sql += """
+            JOIN users AS u ON u.id = v.user_id
+            JOIN services AS s ON s.id = v.service_id
+            JOIN clients AS c ON c.id = v.client_id
+            WHERE v.in_period OR v.partial_week
+            GROUP BY
+                v.user_id, u.display_name, v.service_id, s.name,
+                v.client_id, c.first_name, c.last_name, c.archived_at
+            ORDER BY v.user_id, v.service_id, v.client_id
+        """
 
     values.append(start_date)
     values.append(end_date)
