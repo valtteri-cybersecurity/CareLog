@@ -551,6 +551,71 @@ AUTH_CAPACITY_SLOTS_COLUMNS = (
     "expires_at",
 )
 
+MFA_CHALLENGES_COLUMNS = (
+    "id",
+    "user_id",
+    "purpose",
+    "challenge_digest",
+    "credential_id",
+    "credential_version",
+    "auth_generation",
+    "issued_at",
+    "expires_at",
+)
+MFA_CHALLENGE_CONSUMPTIONS_COLUMNS = ("id", "challenge_id", "consumed_at")
+# The columns of an authenticator that hold no secret. The seed envelope
+# (the wrapped key and the ciphertext) is read only by the "mfa" capability.
+MFA_AUTHENTICATORS_PUBLIC_COLUMNS = (
+    "id",
+    "user_id",
+    "kind",
+    "version",
+    "created_at",
+    "enrollment_expires_at",
+)
+MFA_AUTHENTICATORS_COLUMNS = (
+    "id",
+    "user_id",
+    "kind",
+    "version",
+    "aad_version",
+    "dek_id",
+    "provider_id",
+    "kek_id",
+    "kek_version",
+    "wrapped_key",
+    "payload",
+    "created_at",
+    "enrollment_expires_at",
+)
+MFA_AUTHENTICATORS_INSERT_COLUMNS = (
+    "id",
+    "user_id",
+    "kind",
+    "aad_version",
+    "dek_id",
+    "provider_id",
+    "kek_id",
+    "kek_version",
+    "wrapped_key",
+    "payload",
+    "created_at",
+    "enrollment_expires_at",
+)
+MFA_AUTHENTICATOR_ACTIVATIONS_COLUMNS = (
+    "id",
+    "authenticator_id",
+    "user_id",
+    "sequence",
+    "activated_at",
+)
+MFA_AUTHENTICATOR_REVOCATIONS_COLUMNS = ("id", "authenticator_id", "revoked_at")
+MFA_TOTP_STEPS_COLUMNS = ("id", "authenticator_id", "time_step", "accepted_at")
+MFA_RECOVERY_SETS_COLUMNS = ("id", "user_id", "sequence", "code_count", "issued_at")
+MFA_RECOVERY_SET_REVOCATIONS_COLUMNS = ("id", "set_id", "revoked_at")
+MFA_RECOVERY_CODES_COLUMNS = ("id", "set_id", "user_id", "code_digest")
+MFA_RECOVERY_CODE_CONSUMPTIONS_COLUMNS = ("id", "code_id", "consumed_at")
+
 RUNTIME_CAPABILITIES = {
     # Sessions, password credentials and one-time tokens.
     "auth": {
@@ -595,6 +660,59 @@ RUNTIME_CAPABILITIES = {
         "admin_guard": {
             "SELECT": ADMIN_GUARD_COLUMNS,
             "UPDATE": ("guard_version",),
+        },
+        # The completion of an authentication (SEC-25): a challenge, its
+        # consumption, the accepted TOTP steps and the authenticator
+        # lifecycle markers. All of them are append-only: INSERT, no UPDATE
+        # and no DELETE, so no marker can be undone. This account can read
+        # no seed: it has no privilege on the secret columns of an
+        # authenticator.
+        "mfa_challenges": {
+            "SELECT": MFA_CHALLENGES_COLUMNS,
+            "INSERT": (
+                "user_id",
+                "purpose",
+                "challenge_digest",
+                "credential_id",
+                "credential_version",
+                "auth_generation",
+                "issued_at",
+                "expires_at",
+            ),
+        },
+        "mfa_challenge_consumptions": {
+            "SELECT": MFA_CHALLENGE_CONSUMPTIONS_COLUMNS,
+            "INSERT": ("challenge_id",),
+        },
+        "mfa_authenticators": {
+            "SELECT": MFA_AUTHENTICATORS_PUBLIC_COLUMNS,
+        },
+        "mfa_authenticator_activations": {
+            "SELECT": MFA_AUTHENTICATOR_ACTIVATIONS_COLUMNS,
+            "INSERT": ("authenticator_id", "user_id", "sequence"),
+        },
+        "mfa_authenticator_revocations": {
+            "SELECT": MFA_AUTHENTICATOR_REVOCATIONS_COLUMNS,
+            "INSERT": ("authenticator_id",),
+        },
+        "mfa_totp_steps": {
+            "SELECT": MFA_TOTP_STEPS_COLUMNS,
+            "INSERT": ("authenticator_id", "time_step"),
+        },
+        # A recovery code is redeemed here. Only digests exist, and they are
+        # keyed, so reading them does not give a usable code.
+        "mfa_recovery_sets": {
+            "SELECT": MFA_RECOVERY_SETS_COLUMNS,
+        },
+        "mfa_recovery_set_revocations": {
+            "SELECT": MFA_RECOVERY_SET_REVOCATIONS_COLUMNS,
+        },
+        "mfa_recovery_codes": {
+            "SELECT": MFA_RECOVERY_CODES_COLUMNS,
+        },
+        "mfa_recovery_code_consumptions": {
+            "SELECT": MFA_RECOVERY_CODE_CONSUMPTIONS_COLUMNS,
+            "INSERT": ("code_id",),
         },
     },
     # External (OIDC) identities.
@@ -657,8 +775,65 @@ RUNTIME_CAPABILITIES = {
             "DELETE": True,
         },
     },
-    # There are no MFA tables before SEC-24, so the account gets nothing.
-    "mfa": {},
+    # The custody of MFA secrets (SEC-25). This account reads the seed
+    # envelope of an authenticator (the application still needs the key
+    # service to open it) and enrolls new authenticators and recovery code
+    # sets. It cannot consume a challenge, accept a TOTP step, activate or
+    # revoke an authenticator or issue a session: it has no INSERT on those
+    # tables. A recovery code set is replaced by revoking the older sets
+    # with new marker rows. It reads no user row: whether the account is
+    # active is decided by the validated session and by the "auth" capability.
+    # The business account (carelog_app) has no privilege on any of these
+    # tables.
+    "mfa": {
+        "mfa_authenticators": {
+            "SELECT": MFA_AUTHENTICATORS_COLUMNS,
+            "INSERT": MFA_AUTHENTICATORS_INSERT_COLUMNS,
+        },
+        "mfa_authenticator_activations": {
+            "SELECT": MFA_AUTHENTICATOR_ACTIVATIONS_COLUMNS,
+        },
+        "mfa_authenticator_revocations": {
+            "SELECT": MFA_AUTHENTICATOR_REVOCATIONS_COLUMNS,
+        },
+        "mfa_recovery_sets": {
+            "SELECT": MFA_RECOVERY_SETS_COLUMNS,
+            "INSERT": ("user_id", "sequence", "code_count"),
+        },
+        "mfa_recovery_set_revocations": {
+            "SELECT": MFA_RECOVERY_SET_REVOCATIONS_COLUMNS,
+            "INSERT": ("set_id",),
+        },
+        "mfa_recovery_codes": {
+            "INSERT": ("set_id", "user_id", "code_digest"),
+        },
+    },
+    # Removal of ended MFA records (SEC-25). It sees only the columns that
+    # decide whether a row has ended. The markers of a removed row go with it
+    # (ON DELETE CASCADE). It cannot read a seed or a digest.
+    "mfa_maintenance": {
+        "mfa_challenges": {
+            "SELECT": ("id", "expires_at"),
+            "DELETE": True,
+        },
+        "mfa_authenticators": {
+            "SELECT": ("id", "enrollment_expires_at"),
+            "DELETE": True,
+        },
+        "mfa_authenticator_activations": {
+            "SELECT": ("authenticator_id",),
+        },
+        "mfa_authenticator_revocations": {
+            "SELECT": ("authenticator_id", "revoked_at"),
+        },
+        "mfa_recovery_sets": {
+            "SELECT": ("id",),
+            "DELETE": True,
+        },
+        "mfa_recovery_set_revocations": {
+            "SELECT": ("set_id", "revoked_at"),
+        },
+    },
 }
 
 

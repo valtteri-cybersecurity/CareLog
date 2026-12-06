@@ -23,6 +23,7 @@ from carelog.database.postgres_migrations import (
     v017_authentication,
     v018_auth_integrity,
     v019_rate_limiting,
+    v020_multi_factor_authentication,
 )
 from carelog.database.postgres_migrations.v017_authentication import AUTH_TABLES
 from carelog.database.postgres_migrations.v018_auth_integrity import (
@@ -30,6 +31,9 @@ from carelog.database.postgres_migrations.v018_auth_integrity import (
 )
 from carelog.database.postgres_migrations.v019_rate_limiting import (
     RATE_LIMIT_TABLES,
+)
+from carelog.database.postgres_migrations.v020_multi_factor_authentication import (
+    MFA_TABLES,
 )
 
 
@@ -56,6 +60,7 @@ MIGRATIONS = [
     (17, AUTH_TABLES, v017_authentication.upgrade),
     (18, AUTH_INTEGRITY_TABLES, v018_auth_integrity.upgrade),
     (19, RATE_LIMIT_TABLES, v019_rate_limiting.upgrade),
+    (20, MFA_TABLES, v020_multi_factor_authentication.upgrade),
 ]
 
 
@@ -231,6 +236,80 @@ EXPECTED_COLUMNS = {
         ("leased_at", "timestamp without time zone", "YES", None),
         ("expires_at", "timestamp without time zone", "YES", None),
     ],
+    # The tables of migration v020. Keep these consistent with
+    # v020_multi_factor_authentication.py.
+    "mfa_challenges": [
+        ("id", "bigint", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("purpose", "character varying(20)", "NO", None),
+        ("challenge_digest", "bytea", "NO", None),
+        ("credential_id", "integer", "NO", None),
+        ("credential_version", "integer", "NO", None),
+        ("auth_generation", "bigint", "NO", None),
+        ("issued_at", "timestamp without time zone", "NO", UTC_NOW),
+        ("expires_at", "timestamp without time zone", "NO", None),
+    ],
+    "mfa_challenge_consumptions": [
+        ("id", "bigint", "NO", None),
+        ("challenge_id", "bigint", "NO", None),
+        ("consumed_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "mfa_authenticators": [
+        ("id", "bigint", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("kind", "character varying(10)", "NO", None),
+        ("version", "integer", "NO", "1"),
+        ("aad_version", "integer", "NO", None),
+        ("dek_id", "bytea", "NO", None),
+        ("provider_id", "character varying(64)", "NO", None),
+        ("kek_id", "character varying(64)", "NO", None),
+        ("kek_version", "integer", "NO", None),
+        ("wrapped_key", "bytea", "NO", None),
+        ("payload", "bytea", "NO", None),
+        ("created_at", "timestamp without time zone", "NO", UTC_NOW),
+        ("enrollment_expires_at", "timestamp without time zone", "NO", None),
+    ],
+    "mfa_authenticator_activations": [
+        ("id", "bigint", "NO", None),
+        ("authenticator_id", "bigint", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("sequence", "integer", "NO", None),
+        ("activated_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "mfa_authenticator_revocations": [
+        ("id", "bigint", "NO", None),
+        ("authenticator_id", "bigint", "NO", None),
+        ("revoked_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "mfa_totp_steps": [
+        ("id", "bigint", "NO", None),
+        ("authenticator_id", "bigint", "NO", None),
+        ("time_step", "bigint", "NO", None),
+        ("accepted_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "mfa_recovery_sets": [
+        ("id", "bigint", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("sequence", "integer", "NO", None),
+        ("code_count", "integer", "NO", None),
+        ("issued_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "mfa_recovery_set_revocations": [
+        ("id", "bigint", "NO", None),
+        ("set_id", "bigint", "NO", None),
+        ("revoked_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "mfa_recovery_codes": [
+        ("id", "bigint", "NO", None),
+        ("set_id", "bigint", "NO", None),
+        ("user_id", "integer", "NO", None),
+        ("code_digest", "bytea", "NO", None),
+    ],
+    "mfa_recovery_code_consumptions": [
+        ("id", "bigint", "NO", None),
+        ("code_id", "bigint", "NO", None),
+        ("consumed_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
 }
 
 
@@ -399,6 +478,59 @@ EXPECTED_INDEXES = {
     "auth_capacity_slots": [
         (19, "uq_auth_capacity_slots_pool_slot", True, ["pool", "slot_number"]),
     ],
+    "mfa_challenges": [
+        (20, "idx_mfa_challenges_expires_at", False, ["expires_at"]),
+        (20, "uq_mfa_challenges_challenge_digest", True, ["challenge_digest"]),
+    ],
+    "mfa_challenge_consumptions": [
+        (20, "uq_mfa_challenge_consumptions_challenge_id", True, ["challenge_id"]),
+    ],
+    "mfa_authenticators": [
+        (20, "idx_mfa_authenticators_user_id", False, ["user_id"]),
+    ],
+    "mfa_authenticator_activations": [
+        (
+            20,
+            "uq_mfa_authenticator_activations_authenticator_id",
+            True,
+            ["authenticator_id"],
+        ),
+        (
+            20,
+            "uq_mfa_authenticator_activations_user_sequence",
+            True,
+            ["user_id", "sequence"],
+        ),
+    ],
+    "mfa_authenticator_revocations": [
+        (
+            20,
+            "uq_mfa_authenticator_revocations_authenticator_id",
+            True,
+            ["authenticator_id"],
+        ),
+    ],
+    "mfa_totp_steps": [
+        (
+            20,
+            "uq_mfa_totp_steps_authenticator_step",
+            True,
+            ["authenticator_id", "time_step"],
+        ),
+    ],
+    "mfa_recovery_sets": [
+        (20, "uq_mfa_recovery_sets_user_sequence", True, ["user_id", "sequence"]),
+    ],
+    "mfa_recovery_set_revocations": [
+        (20, "uq_mfa_recovery_set_revocations_set_id", True, ["set_id"]),
+    ],
+    "mfa_recovery_codes": [
+        (20, "idx_mfa_recovery_codes_set_id", False, ["set_id"]),
+        (20, "uq_mfa_recovery_codes_code_digest", True, ["code_digest"]),
+    ],
+    "mfa_recovery_code_consumptions": [
+        (20, "uq_mfa_recovery_code_consumptions_code_id", True, ["code_id"]),
+    ],
 }
 
 
@@ -468,6 +600,40 @@ EXPECTED_FOREIGN_KEYS = {
     ],
     "one_time_token_consumptions": [
         (18, "token_id", "one_time_tokens", "id", "CASCADE", "RESTRICT"),
+    ],
+    "mfa_challenges": [
+        (20, "user_id") + USER_REFERENCE,
+    ],
+    # The marker rows are removed together with their challenge, authenticator,
+    # recovery set or recovery code.
+    "mfa_challenge_consumptions": [
+        (20, "challenge_id", "mfa_challenges", "id", "CASCADE", "RESTRICT"),
+    ],
+    "mfa_authenticators": [
+        (20, "user_id") + USER_REFERENCE,
+    ],
+    "mfa_authenticator_activations": [
+        (20, "authenticator_id", "mfa_authenticators", "id", "CASCADE", "RESTRICT"),
+        (20, "user_id") + USER_REFERENCE,
+    ],
+    "mfa_authenticator_revocations": [
+        (20, "authenticator_id", "mfa_authenticators", "id", "CASCADE", "RESTRICT"),
+    ],
+    "mfa_totp_steps": [
+        (20, "authenticator_id", "mfa_authenticators", "id", "CASCADE", "RESTRICT"),
+    ],
+    "mfa_recovery_sets": [
+        (20, "user_id") + USER_REFERENCE,
+    ],
+    "mfa_recovery_set_revocations": [
+        (20, "set_id", "mfa_recovery_sets", "id", "CASCADE", "RESTRICT"),
+    ],
+    "mfa_recovery_codes": [
+        (20, "set_id", "mfa_recovery_sets", "id", "CASCADE", "RESTRICT"),
+        (20, "user_id") + USER_REFERENCE,
+    ],
+    "mfa_recovery_code_consumptions": [
+        (20, "code_id", "mfa_recovery_codes", "id", "CASCADE", "RESTRICT"),
     ],
 }
 
@@ -635,6 +801,72 @@ EXPECTED_CHECKS = {
             "OR (lease_id IS NOT NULL AND leased_at IS NOT NULL "
             "AND expires_at IS NOT NULL AND expires_at > leased_at)"
         ),
+    },
+    20: {
+        (
+            "mfa_challenges",
+            "chk_mfa_challenges_purpose",
+        ): "purpose = ANY (ARRAY['mfa-login', 'recovery-proof'])",
+        (
+            "mfa_challenges",
+            "chk_mfa_challenges_digest",
+        ): "octet_length(challenge_digest) = 32",
+        ("mfa_challenges", "chk_mfa_challenges_credential_id"): "credential_id >= 1",
+        (
+            "mfa_challenges",
+            "chk_mfa_challenges_credential_version",
+        ): "credential_version >= 1",
+        ("mfa_challenges", "chk_mfa_challenges_generation"): "auth_generation >= 1",
+        ("mfa_challenges", "chk_mfa_challenges_expiry"): "expires_at > issued_at",
+        ("mfa_authenticators", "chk_mfa_authenticators_id"): "id >= 1",
+        ("mfa_authenticators", "chk_mfa_authenticators_kind"): "kind = 'totp'",
+        ("mfa_authenticators", "chk_mfa_authenticators_version"): "version >= 1",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_aad_version",
+        ): "aad_version >= 1",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_dek_id",
+        ): "octet_length(dek_id) = 16",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_provider_id",
+        ): "char_length(provider_id) > 0",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_kek_id",
+        ): "char_length(kek_id) > 0",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_kek_version",
+        ): "kek_version >= 1",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_wrapped_key",
+        ): "octet_length(wrapped_key) >= 1 AND octet_length(wrapped_key) <= 4096",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_payload",
+        ): "octet_length(payload) >= 1",
+        (
+            "mfa_authenticators",
+            "chk_mfa_authenticators_enrollment_expiry",
+        ): "enrollment_expires_at > created_at",
+        (
+            "mfa_authenticator_activations",
+            "chk_mfa_authenticator_activations_sequence",
+        ): "sequence >= 1",
+        ("mfa_totp_steps", "chk_mfa_totp_steps_time_step"): "time_step >= 0",
+        ("mfa_recovery_sets", "chk_mfa_recovery_sets_sequence"): "sequence >= 1",
+        (
+            "mfa_recovery_sets",
+            "chk_mfa_recovery_sets_code_count",
+        ): "code_count >= 1 AND code_count <= 20",
+        (
+            "mfa_recovery_codes",
+            "chk_mfa_recovery_codes_digest",
+        ): "octet_length(code_digest) = 32",
     },
 }
 

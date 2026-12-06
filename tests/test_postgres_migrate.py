@@ -34,7 +34,7 @@ from tests.postgres_helpers import (
 )
 
 
-EXPECTED_VERSIONS = set(range(1, 20))
+EXPECTED_VERSIONS = set(range(1, 21))
 
 # The versions before the authentication tables of v017
 VERSIONS_UNTIL_V016 = set(range(1, 17))
@@ -324,6 +324,32 @@ def test_run_migrations_creates_business_constraints(postgres_cursor, migration_
         ("auth_capacity_slots", "chk_auth_capacity_slots_state"),
     }
 
+    # v020: multi-factor authentication
+    expected |= {
+        ("mfa_authenticator_activations", "chk_mfa_authenticator_activations_sequence"),
+        ("mfa_authenticators", "chk_mfa_authenticators_aad_version"),
+        ("mfa_authenticators", "chk_mfa_authenticators_dek_id"),
+        ("mfa_authenticators", "chk_mfa_authenticators_enrollment_expiry"),
+        ("mfa_authenticators", "chk_mfa_authenticators_id"),
+        ("mfa_authenticators", "chk_mfa_authenticators_kek_id"),
+        ("mfa_authenticators", "chk_mfa_authenticators_kek_version"),
+        ("mfa_authenticators", "chk_mfa_authenticators_kind"),
+        ("mfa_authenticators", "chk_mfa_authenticators_payload"),
+        ("mfa_authenticators", "chk_mfa_authenticators_provider_id"),
+        ("mfa_authenticators", "chk_mfa_authenticators_version"),
+        ("mfa_authenticators", "chk_mfa_authenticators_wrapped_key"),
+        ("mfa_challenges", "chk_mfa_challenges_credential_id"),
+        ("mfa_challenges", "chk_mfa_challenges_credential_version"),
+        ("mfa_challenges", "chk_mfa_challenges_digest"),
+        ("mfa_challenges", "chk_mfa_challenges_expiry"),
+        ("mfa_challenges", "chk_mfa_challenges_generation"),
+        ("mfa_challenges", "chk_mfa_challenges_purpose"),
+        ("mfa_recovery_codes", "chk_mfa_recovery_codes_digest"),
+        ("mfa_recovery_sets", "chk_mfa_recovery_sets_code_count"),
+        ("mfa_recovery_sets", "chk_mfa_recovery_sets_sequence"),
+        ("mfa_totp_steps", "chk_mfa_totp_steps_time_step"),
+    }
+
     assert constraints == expected
 
 
@@ -381,6 +407,9 @@ def test_run_migrations_creates_foreign_key_indexes(postgres_cursor, migration_d
         ("expenses", "idx_expenses_user_id"),
         ("expenses", "idx_expenses_visit_id"),
         ("external_identities", "idx_external_identities_user_id"),
+        ("mfa_authenticators", "idx_mfa_authenticators_user_id"),
+        ("mfa_challenges", "idx_mfa_challenges_expires_at"),
+        ("mfa_recovery_codes", "idx_mfa_recovery_codes_set_id"),
         ("one_time_tokens", "idx_one_time_tokens_expires_at"),
         ("one_time_tokens", "idx_one_time_tokens_user_id"),
         ("rate_limit_counters", "idx_rate_limit_counters_expires_at"),

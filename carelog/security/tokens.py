@@ -12,7 +12,17 @@ TOKEN_ALPHABET = (
     "0123456789"
     "-_"
 )
-ALLOWED_PURPOSES = ("session", "activation", "password-reset")
+# "mfa-challenge" and "recovery-proof" (SEC-25) are the purposes of the
+# authentication challenge and of the proof of a used recovery code. Their digests
+# are stored in mfa_challenges, so a digest of one purpose is never valid for
+# another one.
+ALLOWED_PURPOSES = (
+    "session",
+    "activation",
+    "password-reset",
+    "mfa-challenge",
+    "recovery-proof",
+)
 HASH_LABEL = b"carelog-token-v1"
 HASH_SEPARATOR = b"\x00"
 
