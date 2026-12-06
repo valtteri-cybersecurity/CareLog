@@ -32,6 +32,7 @@ from carelog.config.errors import DatabaseConnectionError
 from carelog.database import database_settings
 from carelog.database import postgres_connection
 from tests.conftest import REAL_PSYCOPG_CONNECT
+from tests.environment_isolation import clean_ambient_environment
 
 SYNTHETIC_PASSWORD = "synthetic-runtime-pass-0001"
 SYNTHETIC_MARKER = "synthetic-tls-ok"
@@ -57,13 +58,11 @@ ONE_DAY = datetime.timedelta(days=1)
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch, tmp_path):
-    # Every test starts without CARELOG_*, AWS_* or PG* variables, so that a
-    # hostile or local environment cannot change a result. Tests set what
-    # they need.
-    names = list(os.environ.keys())
-    for name in names:
-        if name.startswith(("CARELOG_", "AWS_", "PG")):
-            monkeypatch.delenv(name, raising=False)
+    # Every test starts without CARELOG_*, AWS_*, PG* or GITHUB_* variables
+    # and without a name that the production check refuses (for example
+    # GITHUB_REPOSITORY_OWNER of GitHub Actions), so that a hostile or local
+    # environment cannot change a result. Tests set what they need.
+    clean_ambient_environment(monkeypatch)
     monkeypatch.setattr(postgres_connection, "ENV_FILE", tmp_path / "absent.env")
     # libpq takes its error text from the locale. The reason substrings that
     # the tests check are English, so the locale is pinned to C.

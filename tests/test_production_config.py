@@ -38,6 +38,8 @@ from carelog.database.workload_credentials import WorkloadCredential
 from carelog.database.workload_credentials import get_checked_credential
 from carelog.database.workload_credentials import utc_now
 from carelog.security.dev_key_provider import DevKeyProvider
+from tests.environment_isolation import clean_ambient_environment
+from tests.environment_isolation import is_ambient_name
 
 SYNTHETIC_HOST = "db.example.internal"
 SYNTHETIC_USER = "carelog_app"
@@ -89,13 +91,12 @@ NOW = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch, tmp_path):
-    # Every test starts without any CARELOG_*, AWS_* or PG* variable, so the
-    # process environment of the test run cannot change a result. A test sets
-    # what it needs. The .env file is absent unless a test creates one.
-    names = list(os.environ.keys())
-    for name in names:
-        if name.startswith(("CARELOG_", "AWS_", "PG")):
-            monkeypatch.delenv(name, raising=False)
+    # Every test starts without any CARELOG_*, AWS_*, PG* or GITHUB_*
+    # variable and without a name that the production check refuses (for
+    # example GITHUB_REPOSITORY_OWNER of GitHub Actions), so the process
+    # environment of the test run cannot change a result. A test sets what
+    # it needs. The .env file is absent unless a test creates one.
+    clean_ambient_environment(monkeypatch)
     monkeypatch.setattr(postgres_connection, "ENV_FILE", tmp_path / "absent.env")
 
 
@@ -1561,3 +1562,67 @@ def test_development_tls_settings_are_passed_through(monkeypatch, tmp_path, root
     assert recorder.calls[0]["sslmode"] == "require"
     assert recorder.calls[0]["sslrootcert"] == str(root_cert)
     assert "gssencmode" not in recorder.calls[0]
+
+
+# Regression tests for the isolation of the test environment. GitHub Actions
+# sets GITHUB_REPOSITORY_OWNER and GITHUB_REPOSITORY_OWNER_ID. The production
+# check refuses a name with the word OWNER, so these variables made ten
+# production configuration tests and three TLS tests fail in CI.
+
+SYNTHETIC_CI_NAMES = (
+    "GITHUB_REPOSITORY_OWNER",
+    "GITHUB_REPOSITORY_OWNER_ID",
+    "SYNTHETIC_RUNNER_ADMIN",
+)
+
+
+def test_production_check_refuses_ci_owner_variables(monkeypatch):
+    # The production protection stays fail-closed: a name with OWNER or ADMIN
+    # is refused, whatever its value is.
+    for name in SYNTHETIC_CI_NAMES:
+        monkeypatch.setenv(name, "synthetic")
+
+    assert database_settings.contains_role_secrets(os.environ, production=True)
+
+
+def test_clean_environment_removes_ci_owner_variables(monkeypatch):
+    # Arrange: the variables are set after the autouse fixture has run
+    for name in SYNTHETIC_CI_NAMES:
+        monkeypatch.setenv(name, "synthetic")
+
+    assert database_settings.contains_role_secrets(os.environ, production=True)
+
+    # Act
+    clean_ambient_environment(monkeypatch)
+
+    # Assert: no name remains that the production check would refuse
+    for name in SYNTHETIC_CI_NAMES:
+        assert name not in os.environ
+
+    assert not database_settings.contains_role_secrets(os.environ, production=True)
+
+    for name in os.environ:
+        assert not is_ambient_name(name)
+
+
+def test_clean_environment_values_return_after_cleaning():
+    # The variable is set outside the fixture monkeypatch, so that its return
+    # can be checked inside one test with a separate MonkeyPatch.
+    name = "SYNTHETIC_CI_RUNNER_OWNER"
+    previous_value = os.environ.get(name)
+    os.environ[name] = "synthetic"
+    isolated = pytest.MonkeyPatch()
+
+    try:
+        clean_ambient_environment(isolated)
+        assert name not in os.environ
+
+        isolated.undo()
+        assert os.environ.get(name) == "synthetic"
+
+    finally:
+        isolated.undo()
+        if previous_value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous_value
