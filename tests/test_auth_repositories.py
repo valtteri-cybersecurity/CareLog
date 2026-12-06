@@ -62,6 +62,14 @@ def count_rows(cursor, table, user_id=None):
     return cursor.fetchone()[0]
 
 
+def insert_user_with_state(cursor):
+    # v018: insert_user() no longer creates the ledger row, so a session
+    # test needs the generation 1 row first, as the application creates it.
+    user_id = insert_user(cursor)
+    insert_account_auth_state(cursor, user_id)
+    return user_id
+
+
 def assert_safe_error(error, secret_values):
     # The error carries a fixed message and the SQLSTATE only. Neither the
     # message, the representation, nor the chained errors may show a value.
@@ -173,8 +181,11 @@ def test_insert_password_credential_rejects_unknown_format(migrated_cursor):
 
 def test_insert_password_credential_rejects_second_credential(migrated_cursor):
     user_id = insert_user(migrated_cursor)
-    insert_password_credential(migrated_cursor, user_id, "test-only-hash-3", "argon2id")
-    secret = "test-only-hash-4"
+    # An argon2id verifier must start with the Argon2id prefix (v018 CHECK)
+    insert_password_credential(
+        migrated_cursor, user_id, "$argon2id$test-only-hash-3", "argon2id"
+    )
+    secret = "$argon2id$test-only-hash-4"
 
     with pytest.raises(AuthStatementError) as error:
         insert_password_credential(migrated_cursor, user_id, secret, "argon2id")
@@ -206,11 +217,11 @@ def test_update_password_credential_changes_matching_version(migrated_cursor):
     insert_password_credential(migrated_cursor, user_id, "test-only-hash-6", "legacy")
 
     assert update_password_credential(
-        migrated_cursor, user_id, 1, "test-only-hash-7", "argon2id"
+        migrated_cursor, user_id, 1, "$argon2id$test-only-hash-7", "argon2id"
     ) is True
 
     result = select_password_credential(migrated_cursor, user_id)
-    assert result["verifier"] == "test-only-hash-7"
+    assert result["verifier"] == "$argon2id$test-only-hash-7"
     assert result["verifier_format"] == "argon2id"
     assert result["version"] == 2
 
@@ -218,15 +229,17 @@ def test_update_password_credential_changes_matching_version(migrated_cursor):
 def test_update_password_credential_refuses_stale_version(migrated_cursor):
     user_id = insert_user(migrated_cursor)
     insert_password_credential(migrated_cursor, user_id, "test-only-hash-8", "legacy")
-    update_password_credential(migrated_cursor, user_id, 1, "test-only-hash-9", "argon2id")
+    update_password_credential(
+        migrated_cursor, user_id, 1, "$argon2id$test-only-hash-9", "argon2id"
+    )
 
     # Another change happened after the caller read version 1
     assert update_password_credential(
-        migrated_cursor, user_id, 1, "test-only-hash-10", "argon2id"
+        migrated_cursor, user_id, 1, "$argon2id$test-only-hash-10", "argon2id"
     ) is False
 
     result = select_password_credential(migrated_cursor, user_id)
-    assert result["verifier"] == "test-only-hash-9"
+    assert result["verifier"] == "$argon2id$test-only-hash-9"
     assert result["version"] == 2
 
 
@@ -234,7 +247,7 @@ def test_update_password_credential_refuses_unknown_account(migrated_cursor):
     user_id = insert_user(migrated_cursor)
 
     assert update_password_credential(
-        migrated_cursor, user_id, 1, "test-only-hash-11", "argon2id"
+        migrated_cursor, user_id, 1, "$argon2id$test-only-hash-11", "argon2id"
     ) is False
 
 
@@ -314,7 +327,7 @@ def test_select_external_identity_returns_only_approved_columns(migrated_cursor)
 
 
 def test_insert_session_stores_session_and_returns_id(migrated_cursor):
-    user_id = insert_user(migrated_cursor)
+    user_id = insert_user_with_state(migrated_cursor)
     digest = token_bytes(32)
 
     session_id = insert_session(migrated_cursor, user_id, digest, 1, "aal2", FUTURE)
@@ -326,7 +339,7 @@ def test_insert_session_stores_session_and_returns_id(migrated_cursor):
 
 
 def test_insert_session_rejects_wrong_digest_length_without_leaking_it(migrated_cursor):
-    user_id = insert_user(migrated_cursor)
+    user_id = insert_user_with_state(migrated_cursor)
     digest = token_bytes(31)
 
     with pytest.raises(AuthStatementError) as error:
@@ -338,7 +351,7 @@ def test_insert_session_rejects_wrong_digest_length_without_leaking_it(migrated_
 
 
 def test_insert_session_rejects_duplicate_digest_without_leaking_it(migrated_cursor):
-    user_id = insert_user(migrated_cursor)
+    user_id = insert_user_with_state(migrated_cursor)
     digest = token_bytes(32)
     insert_session(migrated_cursor, user_id, digest, 1, "aal1", FUTURE)
 
@@ -351,7 +364,7 @@ def test_insert_session_rejects_duplicate_digest_without_leaking_it(migrated_cur
 
 
 def test_insert_session_rejects_bad_assurance_without_leaking_digest(migrated_cursor):
-    user_id = insert_user(migrated_cursor)
+    user_id = insert_user_with_state(migrated_cursor)
     digest = token_bytes(32)
 
     with pytest.raises(AuthStatementError) as error:
@@ -362,7 +375,7 @@ def test_insert_session_rejects_bad_assurance_without_leaking_digest(migrated_cu
 
 
 def test_select_session_returns_no_digest(migrated_cursor):
-    user_id = insert_user(migrated_cursor)
+    user_id = insert_user_with_state(migrated_cursor)
     digest = token_bytes(32)
     insert_session(migrated_cursor, user_id, digest, 1, "aal1", FUTURE)
 
@@ -385,7 +398,7 @@ def test_select_session_returns_none_for_unknown_digest(migrated_cursor):
 
 
 def test_revoke_session_keeps_first_revocation_time(migrated_cursor):
-    user_id = insert_user(migrated_cursor)
+    user_id = insert_user_with_state(migrated_cursor)
     digest = token_bytes(32)
     session_id = insert_session(migrated_cursor, user_id, digest, 1, "aal1", FUTURE)
 
@@ -397,8 +410,15 @@ def test_revoke_session_keeps_first_revocation_time(migrated_cursor):
     assert select_session(migrated_cursor, digest)["revoked_at"] == first_revocation
 
 
-def test_revoke_session_returns_false_for_unknown_session(migrated_cursor):
-    assert revoke_session(migrated_cursor, 999999) is False
+def test_revoke_session_rejects_unknown_session(migrated_cursor):
+    # v018: a revocation marker references its session, so an unknown
+    # session raises a foreign key violation instead of returning False.
+    with pytest.raises(AuthStatementError) as error:
+        revoke_session(migrated_cursor, 999999)
+
+    assert error.value.sqlstate == psycopg.errors.ForeignKeyViolation.sqlstate
+    migrated_cursor.execute("SELECT COUNT(*) FROM session_revocations")
+    assert migrated_cursor.fetchone()[0] == 0
 
 
 # ONE-TIME TOKENS
@@ -426,10 +446,14 @@ def test_consume_one_time_token_refuses_expired_token(migrated_cursor):
 
     assert consume_one_time_token(migrated_cursor, "password-reset", digest) is None
 
+    # No consumption marker was added for the expired token
     migrated_cursor.execute(
-        "SELECT consumed_at FROM one_time_tokens WHERE token_digest = %s", (digest,)
+        "SELECT COUNT(*) FROM one_time_token_consumptions AS c "
+        "JOIN one_time_tokens AS t ON t.id = c.token_id "
+        "WHERE t.token_digest = %s",
+        (digest,),
     )
-    assert migrated_cursor.fetchone() == (None,)
+    assert migrated_cursor.fetchone() == (0,)
 
 
 def test_consume_one_time_token_refuses_wrong_purpose(migrated_cursor):
@@ -463,7 +487,7 @@ def test_insert_one_time_token_rejects_unknown_purpose_without_leaking_digest(mi
 
 
 def test_delete_expired_auth_records_removes_only_expired_rows(migrated_cursor):
-    user_id = insert_user(migrated_cursor)
+    user_id = insert_user_with_state(migrated_cursor)
     expired_digest = token_bytes(32)
     live_digest = token_bytes(32)
 

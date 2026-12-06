@@ -674,7 +674,18 @@ AUTH_TABLES = (
 )
 
 
-@pytest.mark.parametrize("table", AUTH_TABLES)
+# account_auth_state is not listed: since v018 the application account has
+# SELECT and INSERT on two of its columns (see test_auth_integrity.py).
+NO_APP_ACCESS_AUTH_TABLES = (
+    "password_credentials",
+    "external_identities",
+    "sessions",
+    "one_time_tokens",
+    "admin_guard",
+)
+
+
+@pytest.mark.parametrize("table", NO_APP_ACCESS_AUTH_TABLES)
 def test_app_account_has_no_access_to_auth_tables(app_database, table):
     cursor, app_user, connect_as_app = app_database
     postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
@@ -699,7 +710,9 @@ def test_check_app_permissions_rejects_auth_table_grant(app_database, table):
         sql.Identifier(table), sql.Identifier(app_user)
     ))
 
-    with pytest.raises(RuntimeError, match="on " + table):
+    # account_auth_state has column privileges since v018, so its message
+    # differs from the other tables; the table name must be in every one.
+    with pytest.raises(RuntimeError, match=table):
         postgres_permissions.check_app_permissions(cursor, app_user)
 
 

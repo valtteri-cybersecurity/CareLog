@@ -21,6 +21,7 @@ from carelog.database.postgres_migrations import (
     v012_foreign_key_indexes,
     v014_user_tracking,
     v017_authentication,
+    v018_auth_integrity,
 )
 from tests.postgres_helpers import (
     get_columns,
@@ -33,7 +34,7 @@ from tests.postgres_helpers import (
 )
 
 
-EXPECTED_VERSIONS = set(range(1, 18))
+EXPECTED_VERSIONS = set(range(1, 19))
 
 # The versions before the authentication tables of v017
 VERSIONS_UNTIL_V016 = set(range(1, 17))
@@ -152,6 +153,8 @@ def test_run_migrations_creates_tables(postgres_cursor, migration_database):
         "expenses",
         "visit_trip_legs",
         "visit_note_history",
+        "session_revocations",
+        "one_time_token_consumptions",
         "schema_migrations",
     ]
 
@@ -302,13 +305,13 @@ def test_run_migrations_creates_business_constraints(postgres_cursor, migration_
         ("sessions", "chk_sessions_generation"),
         ("sessions", "chk_sessions_assurance"),
         ("sessions", "chk_sessions_expiry"),
-        ("sessions", "chk_sessions_revoked"),
         ("one_time_tokens", "chk_one_time_tokens_purpose"),
         ("one_time_tokens", "chk_one_time_tokens_token_digest"),
         ("one_time_tokens", "chk_one_time_tokens_expiry"),
-        ("one_time_tokens", "chk_one_time_tokens_consumed"),
         ("admin_guard", "chk_admin_guard_single_row"),
         ("admin_guard", "chk_admin_guard_version"),
+        # v018: the Argon2id format check replaces the removed flag checks
+        ("password_credentials", "chk_password_credentials_argon2id"),
     }
 
     assert constraints == expected
@@ -996,6 +999,43 @@ def test_run_migrations_rejects_missing_table(postgres_cursor, migration_databas
             "ALTER TABLE external_identities DROP CONSTRAINT external_identities_user_id_fkey",
             "Invalid foreign keys in table: external_identities",
         ),
+        # Migration v018: append-only ledger, markers and Argon2id check
+        (
+            "ALTER TABLE account_auth_state ADD CONSTRAINT uq_account_auth_state_user_id "
+            "UNIQUE (user_id)",
+            "Invalid indexes in table: account_auth_state",
+        ),
+        (
+            "ALTER TABLE account_auth_state DROP CONSTRAINT uq_account_auth_state_user_generation",
+            "Invalid indexes in table: account_auth_state",
+        ),
+        (
+            "ALTER TABLE sessions ADD COLUMN revoked_at TIMESTAMP",
+            "Invalid columns in table: sessions",
+        ),
+        (
+            "ALTER TABLE one_time_tokens ADD COLUMN consumed_at TIMESTAMP",
+            "Invalid columns in table: one_time_tokens",
+        ),
+        (
+            "ALTER TABLE session_revocations DROP CONSTRAINT session_revocations_session_id_fkey",
+            "Invalid foreign keys in table: session_revocations",
+        ),
+        (
+            "ALTER TABLE one_time_token_consumptions "
+            "DROP CONSTRAINT one_time_token_consumptions_token_id_fkey",
+            "Invalid foreign keys in table: one_time_token_consumptions",
+        ),
+        (
+            "ALTER TABLE password_credentials DROP CONSTRAINT chk_password_credentials_argon2id",
+            "Missing CHECK constraints",
+        ),
+        (
+            "ALTER TABLE password_credentials DROP CONSTRAINT chk_password_credentials_argon2id; "
+            "ALTER TABLE password_credentials ADD CONSTRAINT chk_password_credentials_argon2id "
+            "CHECK (verifier_format <> 'argon2id')",
+            "Invalid CHECK constraint: password_credentials.chk_password_credentials_argon2id",
+        ),
     ],
 )
 def test_run_migrations_detects_changed_schema(
@@ -1255,3 +1295,283 @@ def test_failed_authentication_migration_is_rolled_back(
         (user_id,),
     )
     assert postgres_cursor.fetchone() == ("test-only-hash-rollback",)
+
+
+# Migration v018: append-only authorization ledger, revocation and
+# consumption markers, and the Argon2id format check (SEC-14).
+
+# Fixed synthetic values of a v017 database. The times are in the past
+# and the future, so the tests do not depend on the day they run.
+V017_CREATED_AT = datetime(2000, 1, 1, 9, 0)
+V017_ISSUED_AT = datetime(2000, 1, 1, 9, 0)
+V017_FUTURE = datetime(2099, 1, 1)
+REVOKED_AT = datetime(2000, 1, 2, 10, 0)
+CONSUMED_AT = datetime(2000, 1, 3, 11, 30)
+
+V018_MARKER_TABLES = ("session_revocations", "one_time_token_consumptions")
+
+REVOKED_DIGEST = b"\x01" * 32
+LIVE_DIGEST = b"\x02" * 32
+CONSUMED_DIGEST = b"\x03" * 32
+UNCONSUMED_DIGEST = b"\x04" * 32
+
+
+def build_v017_database(cursor):
+    # A database as the release before SEC-14 left it: migrations 1 to 17.
+    with cursor.connection.transaction():
+        build_database_until(cursor, 17)
+
+
+def fetch_rows(cursor, query, values=()):
+    cursor.execute(query, values)
+    return cursor.fetchall()
+
+
+def get_session_rows(cursor):
+    return fetch_rows(
+        cursor,
+        "SELECT id, user_id, token_digest, auth_generation, assurance_level, "
+        "created_at, expires_at FROM sessions ORDER BY id",
+    )
+
+
+def get_token_rows(cursor):
+    return fetch_rows(
+        cursor,
+        "SELECT id, user_id, purpose, token_digest, issued_at, expires_at "
+        "FROM one_time_tokens ORDER BY id",
+    )
+
+
+def get_constraint_count(cursor, name):
+    return fetch_rows(
+        cursor, "SELECT COUNT(*) FROM pg_constraint WHERE conname = %s", (name,)
+    )[0][0]
+
+
+def test_upgrade_from_v017_database_moves_flags_to_markers(postgres_cursor, migration_database):
+    build_v017_database(postgres_cursor)
+
+    admin_id = insert_user(postgres_cursor, "admin.v018.test@example.com", "admin")
+    worker_id = insert_user(postgres_cursor, "worker.v018.test@example.com", "worker")
+    row_less_id = insert_user(postgres_cursor, "norow.v018.test@example.com", "worker")
+
+    # The admin has a generation 4 row, the worker a generation 1 row
+    postgres_cursor.execute(
+        "INSERT INTO account_auth_state (user_id, auth_generation) VALUES (%s, 4)",
+        (admin_id,),
+    )
+    postgres_cursor.execute(
+        "INSERT INTO account_auth_state (user_id) VALUES (%s)", (worker_id,)
+    )
+
+    # The row-less account: its state row is removed by hand, as an older
+    # release could leave it
+    postgres_cursor.execute(
+        "INSERT INTO account_auth_state (user_id) VALUES (%s)", (row_less_id,)
+    )
+    postgres_cursor.execute(
+        "DELETE FROM account_auth_state WHERE user_id = %s", (row_less_id,)
+    )
+
+    postgres_cursor.execute(
+        "INSERT INTO password_credentials (user_id, verifier, verifier_format) "
+        "VALUES (%s, 'test-only-hash-v018', 'legacy')",
+        (admin_id,),
+    )
+
+    # One revoked and one live session, one consumed and one unconsumed token
+    postgres_cursor.execute(
+        "INSERT INTO sessions (user_id, token_digest, auth_generation, assurance_level, "
+        "created_at, expires_at, revoked_at) "
+        "VALUES (%s, %s, 1, 'aal1', %s, %s, %s) RETURNING id",
+        (admin_id, REVOKED_DIGEST, V017_CREATED_AT, V017_FUTURE, REVOKED_AT),
+    )
+    revoked_session_id = postgres_cursor.fetchone()[0]
+    postgres_cursor.execute(
+        "INSERT INTO sessions (user_id, token_digest, auth_generation, assurance_level, "
+        "created_at, expires_at) VALUES (%s, %s, 1, 'aal1', %s, %s)",
+        (worker_id, LIVE_DIGEST, V017_CREATED_AT, V017_FUTURE),
+    )
+    postgres_cursor.execute(
+        "INSERT INTO one_time_tokens (user_id, purpose, token_digest, issued_at, "
+        "expires_at, consumed_at) VALUES (%s, 'activation', %s, %s, %s, %s) RETURNING id",
+        (worker_id, CONSUMED_DIGEST, V017_ISSUED_AT, V017_FUTURE, CONSUMED_AT),
+    )
+    consumed_token_id = postgres_cursor.fetchone()[0]
+    postgres_cursor.execute(
+        "INSERT INTO one_time_tokens (user_id, purpose, token_digest, issued_at, "
+        "expires_at) VALUES (%s, 'password-reset', %s, %s, %s)",
+        (admin_id, UNCONSUMED_DIGEST, V017_ISSUED_AT, V017_FUTURE),
+    )
+
+    profiles_before = get_user_profiles(postgres_cursor)
+    sessions_before = get_session_rows(postgres_cursor)
+    tokens_before = get_token_rows(postgres_cursor)
+    credentials_before = fetch_rows(
+        postgres_cursor,
+        "SELECT user_id, verifier, verifier_format FROM password_credentials ORDER BY user_id",
+    )
+
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
+    postgres_migrate.validate_schema(postgres_cursor, EXPECTED_VERSIONS)
+
+    # Every account has a ledger row; the existing generation is kept and
+    # the row-less account gets generation 1
+    ledger = fetch_rows(
+        postgres_cursor,
+        "SELECT user_id, auth_generation FROM account_auth_state ORDER BY user_id",
+    )
+    assert ledger == [(admin_id, 4), (worker_id, 1), (row_less_id, 1)]
+
+    # The markers hold exactly the former flags, with their times
+    revocations = fetch_rows(
+        postgres_cursor,
+        "SELECT session_id, revoked_at FROM session_revocations ORDER BY session_id",
+    )
+    assert revocations == [(revoked_session_id, REVOKED_AT)]
+
+    consumptions = fetch_rows(
+        postgres_cursor,
+        "SELECT token_id, consumed_at FROM one_time_token_consumptions ORDER BY token_id",
+    )
+    assert consumptions == [(consumed_token_id, CONSUMED_AT)]
+
+    # The flag columns are gone
+    session_columns = []
+    for column in get_columns(postgres_cursor, "sessions"):
+        session_columns.append(column[0])
+    token_columns = []
+    for column in get_columns(postgres_cursor, "one_time_tokens"):
+        token_columns.append(column[0])
+    assert "revoked_at" not in session_columns
+    assert "consumed_at" not in token_columns
+
+    # Profiles, credentials, sessions and tokens are unchanged: nothing
+    # was invented or lost
+    assert get_user_profiles(postgres_cursor) == profiles_before
+    assert fetch_rows(
+        postgres_cursor,
+        "SELECT user_id, verifier, verifier_format FROM password_credentials ORDER BY user_id",
+    ) == credentials_before
+    assert get_session_rows(postgres_cursor) == sessions_before
+    assert get_token_rows(postgres_cursor) == tokens_before
+
+    # A second run changes nothing
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert get_user_profiles(postgres_cursor) == profiles_before
+    assert fetch_rows(
+        postgres_cursor,
+        "SELECT user_id, auth_generation FROM account_auth_state ORDER BY user_id",
+    ) == ledger
+    assert fetch_rows(postgres_cursor, "SELECT COUNT(*) FROM session_revocations") == [(1,)]
+    assert fetch_rows(postgres_cursor, "SELECT COUNT(*) FROM one_time_token_consumptions") == [(1,)]
+
+
+def test_interrupted_v018_migration_is_rolled_back(postgres_cursor, migration_database, monkeypatch):
+    build_v017_database(postgres_cursor)
+
+    admin_id = insert_user(postgres_cursor, "rollback.v018.test@example.com", "admin")
+    postgres_cursor.execute(
+        "INSERT INTO account_auth_state (user_id) VALUES (%s)", (admin_id,)
+    )
+    postgres_cursor.execute(
+        "INSERT INTO sessions (user_id, token_digest, auth_generation, assurance_level, "
+        "created_at, expires_at, revoked_at) "
+        "VALUES (%s, %s, 1, 'aal1', %s, %s, %s)",
+        (admin_id, REVOKED_DIGEST, V017_CREATED_AT, V017_FUTURE, REVOKED_AT),
+    )
+    profiles_before = get_user_profiles(postgres_cursor)
+    sessions_before = get_session_rows(postgres_cursor)
+
+    # The real v018 runs first, then a failure happens in the same
+    # transaction, after the marker tables and the copy exist.
+    def upgrade_then_fail(cursor):
+        v018_auth_integrity.upgrade(cursor)
+        raise RuntimeError("Simulated migration failure")
+
+    original_migrations = postgres_migrate.MIGRATIONS
+    failing_migrations = []
+
+    for version, table, upgrade in original_migrations:
+        if version == 18:
+            upgrade = upgrade_then_fail
+
+        failing_migrations.append((version, table, upgrade))
+
+    monkeypatch.setattr(postgres_migrate, "MIGRATIONS", failing_migrations)
+
+    with pytest.raises(RuntimeError) as error:
+        postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert str(error.value) == "Simulated migration failure"
+
+    # Version 18 is not recorded, the v017 schema is intact and no marker
+    # table exists
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == set(range(1, 18))
+    assert get_constraint_count(postgres_cursor, "uq_account_auth_state_user_id") == 1
+    assert get_constraint_count(postgres_cursor, "uq_account_auth_state_user_generation") == 0
+    assert get_constraint_count(postgres_cursor, "chk_password_credentials_argon2id") == 0
+
+    session_columns = []
+    for column in get_columns(postgres_cursor, "sessions"):
+        session_columns.append(column[0])
+    assert "revoked_at" in session_columns
+
+    for table in V018_MARKER_TABLES:
+        assert not table_exists(postgres_cursor, table)
+
+    assert get_user_profiles(postgres_cursor) == profiles_before
+    assert get_session_rows(postgres_cursor) == sessions_before
+
+    # The next run without the failure completes the migration
+    monkeypatch.setattr(postgres_migrate, "MIGRATIONS", original_migrations)
+    postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == EXPECTED_VERSIONS
+    assert fetch_rows(
+        postgres_cursor,
+        "SELECT session_id, revoked_at FROM session_revocations",
+    ) == [(sessions_before[0][0], REVOKED_AT)]
+
+
+def test_v018_copy_mismatch_reports_no_verifier_text(postgres_cursor, migration_database, monkeypatch):
+    build_v017_database(postgres_cursor)
+
+    verifier = "SECRET-MARKER-VERIFIER"
+    admin_id = insert_user(postgres_cursor, "mismatch.v018.test@example.com", "admin")
+    postgres_cursor.execute(
+        "INSERT INTO password_credentials (user_id, verifier, verifier_format) "
+        "VALUES (%s, %s, 'legacy')",
+        (admin_id, verifier),
+    )
+    postgres_cursor.execute(
+        "INSERT INTO sessions (user_id, token_digest, auth_generation, assurance_level, "
+        "created_at, expires_at, revoked_at) "
+        "VALUES (%s, %s, 1, 'aal1', %s, %s, %s)",
+        (admin_id, REVOKED_DIGEST, V017_CREATED_AT, V017_FUTURE, REVOKED_AT),
+    )
+
+    # The copy of the revoked sessions is skipped, so verify_copy must
+    # find the mismatch
+    def skip_copy(cursor):
+        return None
+
+    monkeypatch.setattr(v018_auth_integrity, "copy_markers", skip_copy)
+
+    with pytest.raises(RuntimeError) as error:
+        postgres_migrate.run_postgres_migrations(migration_database, password="test-only")
+
+    assert "number of copied session revocations does not match" in str(error.value)
+    assert verifier not in str(error.value)
+    assert error.value.__context__ is None
+    assert error.value.__cause__ is None
+
+    # Nothing of v018 was saved
+    assert postgres_migrate.get_applied_versions(postgres_cursor) == set(range(1, 18))
+    assert get_constraint_count(postgres_cursor, "uq_account_auth_state_user_id") == 1
+    for table in V018_MARKER_TABLES:
+        assert not table_exists(postgres_cursor, table)

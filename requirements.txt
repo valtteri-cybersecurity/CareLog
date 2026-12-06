@@ -12,3 +12,6 @@ cryptography==51.0.1
 cffi==2.1.1
 pycparser==3.12
 
+# Argon2id password hashing (SEC-14). argon2-cffi needs its C bindings.
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.2.0

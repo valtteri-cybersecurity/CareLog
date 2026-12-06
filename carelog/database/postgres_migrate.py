@@ -21,8 +21,12 @@ from carelog.database.postgres_migrations import (
     v015_note_history_clock,
     v016_user_without_password,
     v017_authentication,
+    v018_auth_integrity,
 )
 from carelog.database.postgres_migrations.v017_authentication import AUTH_TABLES
+from carelog.database.postgres_migrations.v018_auth_integrity import (
+    AUTH_INTEGRITY_TABLES,
+)
 
 
 # Migrations in order: version, created table (None if the migration
@@ -46,6 +50,7 @@ MIGRATIONS = [
     (15, None, v015_note_history_clock.upgrade),
     (16, None, v016_user_without_password.upgrade),
     (17, AUTH_TABLES, v017_authentication.upgrade),
+    (18, AUTH_INTEGRITY_TABLES, v018_auth_integrity.upgrade),
 ]
 
 
@@ -192,6 +197,18 @@ EXPECTED_COLUMNS = {
         ("id", "integer", "NO", None),
         ("guard_version", "bigint", "NO", "1"),
     ],
+    # The tables of migration v018. Keep these consistent with
+    # v018_auth_integrity.py.
+    "session_revocations": [
+        ("id", "bigint", "NO", None),
+        ("session_id", "bigint", "NO", None),
+        ("revoked_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
+    "one_time_token_consumptions": [
+        ("id", "bigint", "NO", None),
+        ("token_id", "bigint", "NO", None),
+        ("consumed_at", "timestamp without time zone", "NO", UTC_NOW),
+    ],
 }
 
 
@@ -266,6 +283,33 @@ EXPECTED_V017_DROPPED_COLUMNS = {
     "users": ["password_hash"],
 }
 
+# Existing columns that migration v018 drops. The revocation and the
+# consumption move to marker tables. Keep this consistent with
+# v018_auth_integrity.py.
+EXPECTED_V018_DROPPED_COLUMNS = {
+    "sessions": ["revoked_at"],
+    "one_time_tokens": ["consumed_at"],
+}
+
+# Indexes that a later migration drops: version that drops the index,
+# and (table, index name). Once the version is applied, the index is no
+# longer expected.
+EXPECTED_DROPPED_INDEXES = {
+    18: [
+        ("account_auth_state", "uq_account_auth_state_user_id"),
+    ],
+}
+
+# CHECK constraints that a later migration drops: version that drops the
+# constraint, and (table, constraint name). Once the version is applied,
+# the constraint is no longer expected.
+EXPECTED_DROPPED_CHECKS = {
+    18: [
+        ("sessions", "chk_sessions_revoked"),
+        ("one_time_tokens", "chk_one_time_tokens_consumed"),
+    ],
+}
+
 
 # Indexes other than the primary key: version that creates the index,
 # index name, unique, and its key columns as PostgreSQL shows them.
@@ -296,6 +340,12 @@ EXPECTED_INDEXES = {
     ],
     "account_auth_state": [
         (17, "uq_account_auth_state_user_id", True, ["user_id"]),
+        (
+            18,
+            "uq_account_auth_state_user_generation",
+            True,
+            ["user_id", "auth_generation"],
+        ),
     ],
     "password_credentials": [
         (17, "uq_password_credentials_user_id", True, ["user_id"]),
@@ -313,6 +363,12 @@ EXPECTED_INDEXES = {
         (17, "idx_one_time_tokens_expires_at", False, ["expires_at"]),
         (17, "idx_one_time_tokens_user_id", False, ["user_id"]),
         (17, "uq_one_time_tokens_token_digest", True, ["token_digest"]),
+    ],
+    "session_revocations": [
+        (18, "uq_session_revocations_session_id", True, ["session_id"]),
+    ],
+    "one_time_token_consumptions": [
+        (18, "uq_one_time_token_consumptions_token_id", True, ["token_id"]),
     ],
 }
 
@@ -376,6 +432,13 @@ EXPECTED_FOREIGN_KEYS = {
     ],
     "one_time_tokens": [
         (17, "user_id") + USER_REFERENCE,
+    ],
+    # The marker rows are removed together with their session or token.
+    "session_revocations": [
+        (18, "session_id", "sessions", "id", "CASCADE", "RESTRICT"),
+    ],
+    "one_time_token_consumptions": [
+        (18, "token_id", "one_time_tokens", "id", "CASCADE", "RESTRICT"),
     ],
 }
 
@@ -510,6 +573,12 @@ EXPECTED_CHECKS = {
         ): "consumed_at >= issued_at",
         ("admin_guard", "chk_admin_guard_single_row"): "id = 1",
         ("admin_guard", "chk_admin_guard_version"): "guard_version >= 1",
+    },
+    18: {
+        (
+            "password_credentials",
+            "chk_password_credentials_argon2id",
+        ): "verifier_format <> 'argon2id' OR left(verifier, 10) = '$argon2id$'",
     },
 }
 
@@ -688,6 +757,16 @@ def _validate_table_columns(cursor, table, applied_versions):
 
         expected_columns = remaining_columns
 
+    # Existing columns that v018 drops
+    if 18 in applied_versions and table in EXPECTED_V018_DROPPED_COLUMNS:
+        remaining_columns = []
+
+        for column in expected_columns:
+            if column[0] not in EXPECTED_V018_DROPPED_COLUMNS[table]:
+                remaining_columns.append(column)
+
+        expected_columns = remaining_columns
+
     if columns != expected_columns:
         raise RuntimeError(f"Invalid columns in table: {table}")
 
@@ -746,10 +825,19 @@ def _validate_table_indexes(cursor, table, applied_versions):
 
         indexes.append((name, unique, keys))
 
+    # An index that an applied later migration dropped is not expected.
+    dropped_indexes = []
+
+    for version, dropped in EXPECTED_DROPPED_INDEXES.items():
+        if version in applied_versions:
+            for dropped_table, dropped_name in dropped:
+                if dropped_table == table:
+                    dropped_indexes.append(dropped_name)
+
     expected_indexes = []
 
     for version, name, unique, keys in EXPECTED_INDEXES.get(table, []):
-        if version in applied_versions:
+        if version in applied_versions and name not in dropped_indexes:
             expected_indexes.append((name, unique, keys))
 
     expected_indexes.sort()
@@ -974,6 +1062,13 @@ def validate_business_constraints(cursor, applied_versions):
     for version, checks in EXPECTED_CHECKS.items():
         if version in applied_versions:
             expected_checks.update(checks)
+
+    # A CHECK constraint that an applied later migration dropped is not
+    # expected.
+    for version, dropped in EXPECTED_DROPPED_CHECKS.items():
+        if version in applied_versions:
+            for key in dropped:
+                expected_checks.pop(key, None)
 
     found = set()
 

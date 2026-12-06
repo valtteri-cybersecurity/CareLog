@@ -10,20 +10,24 @@ def consume_one_time_token(
 ) -> int | None:
 
     # Used by the "auth" database capability.
-    # One atomic UPDATE checks and consumes the token, so two requests
-    # cannot both use it. The database clock decides if it has expired.
+    # Both statements run in the caller's transaction. The first one adds
+    # the consumption marker of a matching, unexpired token. The unique
+    # constraint on token_id makes the token single-use, also when two
+    # requests use it at the same time: only one of them inserts the
+    # marker. The database clock decides if the token has expired.
     # Returns the user id, or None if the token is unknown, already used,
     # expired or has another purpose.
     execute_auth_statement(
         cursor,
         """
-        UPDATE one_time_tokens
-        SET consumed_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
-        WHERE purpose = %s
-          AND token_digest = %s
-          AND consumed_at IS NULL
-          AND expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
-        RETURNING user_id
+        INSERT INTO one_time_token_consumptions (token_id)
+        SELECT t.id
+        FROM one_time_tokens AS t
+        WHERE t.purpose = %s
+          AND t.token_digest = %s
+          AND t.expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+        ON CONFLICT (token_id) DO NOTHING
+        RETURNING token_id
         """,
         (purpose, token_digest)
     )
@@ -33,4 +37,16 @@ def consume_one_time_token(
     if result is None:
         return None
 
-    return result[0]
+    token_id = result[0]
+
+    execute_auth_statement(
+        cursor,
+        """
+        SELECT user_id
+        FROM one_time_tokens
+        WHERE id = %s
+        """,
+        (token_id,)
+    )
+
+    return cursor.fetchone()[0]

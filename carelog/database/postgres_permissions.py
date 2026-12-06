@@ -9,7 +9,8 @@ MIGRATION_USER = "carelog_migrator"
 # Table privileges of the application account. Grant only what the
 # repositories need. The user columns of v014 need no new privileges: a
 # foreign key to users is checked with the rights of the table owner.
-# The users table is not listed: it has only column privileges, below.
+# The users and account_auth_state tables are not listed: they have only
+# column privileges, below.
 APP_TABLE_PRIVILEGES = {
     "clients": ("SELECT", "INSERT", "UPDATE"),
     "services": ("SELECT", "INSERT", "UPDATE"),
@@ -39,6 +40,25 @@ APP_USERS_PRIVILEGES = {
     "SELECT": APP_USERS_COLUMNS,
     "INSERT": APP_USERS_INSERT_COLUMNS,
     "UPDATE": APP_USERS_UPDATE_COLUMNS,
+}
+
+# The application account administers users for now, so it appends a new
+# generation to account_auth_state in the same transaction as a user
+# change. It may read and insert the two columns below. It has no UPDATE
+# and no DELETE: a generation can never be lowered or removed. It has no
+# access to the other authentication tables.
+APP_AUTH_STATE_PRIVILEGES = {
+    "SELECT": ("user_id", "auth_generation"),
+    "INSERT": ("user_id", "auth_generation"),
+}
+
+# Tables where the application account has only column privileges:
+# table -> privilege -> columns. Every other column and privilege is
+# excessive. Granted by grant_app_permissions() and verified by
+# check_app_permissions().
+APP_COLUMN_PRIVILEGES = {
+    "users": APP_USERS_PRIVILEGES,
+    "account_auth_state": APP_AUTH_STATE_PRIVILEGES,
 }
 
 # All table privileges in PostgreSQL 16.
@@ -91,11 +111,13 @@ def grant_app_permissions(cursor, app_user, owner_user):
         query = sql.SQL("GRANT " + ", ".join(privileges) + " ON TABLE {} TO {}")
         cursor.execute(query.format(sql.Identifier(table), user))
 
-    for privilege, columns in APP_USERS_PRIVILEGES.items():
-        query = sql.SQL(
-            "GRANT " + privilege + " (" + ", ".join(columns) + ") ON TABLE users TO {}"
-        )
-        cursor.execute(query.format(user))
+    # The column names come only from the fixed definitions above.
+    for table, privileges in APP_COLUMN_PRIVILEGES.items():
+        for privilege, columns in privileges.items():
+            query = sql.SQL(
+                "GRANT " + privilege + " (" + ", ".join(columns) + ") ON TABLE {} TO {}"
+            )
+            cursor.execute(query.format(sql.Identifier(table), user))
 
 
 def check_app_view_permissions(cursor, app_user):
@@ -135,16 +157,22 @@ def check_app_view_permissions(cursor, app_user):
                 )
 
 
-def check_app_users_columns(cursor, app_user):
-    # Every column of users must have exactly the listed privileges.
+def check_app_table_columns(cursor, app_user, table):
+    # Every column of the table must have exactly the privileges listed in
+    # APP_COLUMN_PRIVILEGES. The privileges that are not listed (for
+    # example UPDATE or REFERENCES) must be missing on every column.
+    # has_column_privilege() is also true for a privilege on the whole
+    # table, so a table-wide grant is found as well.
+    allowed_privileges = APP_COLUMN_PRIVILEGES[table]
+
     cursor.execute("""
         SELECT a.attname
         FROM pg_attribute AS a
-        WHERE a.attrelid = 'users'::regclass
+        WHERE a.attrelid = %s::regclass
           AND a.attnum > 0
           AND NOT a.attisdropped
         ORDER BY a.attnum
-    """)
+    """, (table,))
 
     columns = []
 
@@ -152,10 +180,12 @@ def check_app_users_columns(cursor, app_user):
         columns.append(row[0])
 
     for column in columns:
-        for privilege, allowed_columns in APP_USERS_PRIVILEGES.items():
+        for privilege in COLUMN_PRIVILEGES:
+            allowed_columns = allowed_privileges.get(privilege, ())
+
             cursor.execute(
-                "SELECT has_column_privilege(%s, 'users', %s, %s)",
-                (app_user, column, privilege),
+                "SELECT has_column_privilege(%s, %s, %s, %s)",
+                (app_user, table, column, privilege),
             )
             has_privilege = cursor.fetchone()[0]
 
@@ -165,12 +195,12 @@ def check_app_users_columns(cursor, app_user):
 
                 if privilege == "SELECT":
                     raise RuntimeError(
-                        f"Application account cannot read users.{column}"
+                        f"Application account cannot read {table}.{column}"
                     )
 
                 raise RuntimeError(
                     f"Application account is missing privilege: "
-                    f"{privilege} on users.{column}"
+                    f"{privilege} on {table}.{column}"
                 )
 
             if not has_privilege:
@@ -178,14 +208,19 @@ def check_app_users_columns(cursor, app_user):
 
             if privilege == "SELECT":
                 raise RuntimeError(
-                    f"Application account can read users.{column}. "
+                    f"Application account can read {table}.{column}. "
                     "Manual review required"
                 )
 
             raise RuntimeError(
                 f"Application account has excessive privilege: "
-                f"{privilege} on users.{column}. Manual review required"
+                f"{privilege} on {table}.{column}. Manual review required"
             )
+
+
+def check_app_users_columns(cursor, app_user):
+    # Every column of users must have exactly the listed privileges.
+    check_app_table_columns(cursor, app_user, "users")
 
 
 def check_app_permissions(cursor, app_user):
@@ -346,17 +381,21 @@ def check_app_permissions(cursor, app_user):
                         f"{privilege} on {table}"
                     )
 
-            # users is checked column by column below.
-            elif table == "users" and privilege == "SELECT":
+            # users and account_auth_state are checked column by column
+            # below.
+            elif table in APP_COLUMN_PRIVILEGES and privilege == "SELECT":
                 if table_privilege:
                     raise RuntimeError(
-                        "Application account can read every users column. "
+                        f"Application account can read every {table} column. "
                         "Manual review required"
                     )
 
             # A privilege on the whole table is excessive also for the
             # privileges that are allowed on some columns.
-            elif table == "users" and privilege in APP_USERS_PRIVILEGES:
+            elif (
+                table in APP_COLUMN_PRIVILEGES
+                and privilege in APP_COLUMN_PRIVILEGES[table]
+            ):
                 if table_privilege:
                     raise RuntimeError(
                         f"Application account has excessive privilege: "
@@ -369,8 +408,9 @@ def check_app_permissions(cursor, app_user):
                     f"{privilege} on {table}. Manual review required"
                 )
 
-    if "users" in tables:
-        check_app_users_columns(cursor, app_user)
+    for table in APP_COLUMN_PRIVILEGES:
+        if table in tables:
+            check_app_table_columns(cursor, app_user, table)
 
     check_app_view_permissions(cursor, app_user)
 
@@ -436,18 +476,24 @@ def apply_app_permissions(app_user, database=None, *, password):
             connection.close()
 
 
-# Runtime capabilities for the authentication accounts (SEC-13). A runtime
-# account gets exactly one capability. Each capability lists the table
-# privileges: table -> privilege -> columns. SELECT, INSERT and UPDATE are
-# granted for the listed columns only, so a column added later is not
-# exposed by default. DELETE is a table privilege and is given as True.
-# The application account carelog_app gets none of these tables.
+# Runtime capabilities for the authentication accounts (SEC-13, SEC-14). A
+# runtime account gets exactly one capability. Each capability lists the
+# table privileges: table -> privilege -> columns. SELECT, INSERT and
+# UPDATE are granted for the listed columns only, so a column added later
+# is not exposed by default. DELETE is a table privilege and is given as
+# True.
+#
+# Since migration 18 the generation ledger (account_auth_state), the session
+# revocations and the token consumptions are append-only: no runtime
+# account has UPDATE on them, and DELETE only where noted. So a runtime
+# account cannot lower a generation, un-revoke a session or un-consume a
+# token. The application account carelog_app gets only the column
+# privileges of APP_AUTH_STATE_PRIVILEGES on account_auth_state.
 ACCOUNT_AUTH_STATE_COLUMNS = (
     "id",
     "user_id",
     "auth_generation",
     "created_at",
-    "updated_at",
 )
 PASSWORD_CREDENTIALS_COLUMNS = (
     "id",
@@ -477,8 +523,8 @@ SESSIONS_COLUMNS = (
     "assurance_level",
     "created_at",
     "expires_at",
-    "revoked_at",
 )
+SESSION_REVOCATIONS_COLUMNS = ("id", "session_id", "revoked_at")
 ONE_TIME_TOKENS_COLUMNS = (
     "id",
     "user_id",
@@ -486,8 +532,8 @@ ONE_TIME_TOKENS_COLUMNS = (
     "token_digest",
     "issued_at",
     "expires_at",
-    "consumed_at",
 )
+ONE_TIME_TOKEN_CONSUMPTIONS_COLUMNS = ("id", "token_id", "consumed_at")
 ADMIN_GUARD_COLUMNS = ("id", "guard_version")
 
 RUNTIME_CAPABILITIES = {
@@ -496,10 +542,10 @@ RUNTIME_CAPABILITIES = {
         "users": {
             "SELECT": ("id", "role", "is_active"),
         },
+        # Append-only: a new generation is a new row.
         "account_auth_state": {
             "SELECT": ACCOUNT_AUTH_STATE_COLUMNS,
-            "INSERT": ("user_id",),
-            "UPDATE": ("auth_generation", "updated_at"),
+            "INSERT": ("user_id", "auth_generation"),
         },
         "password_credentials": {
             "SELECT": PASSWORD_CREDENTIALS_COLUMNS,
@@ -516,12 +562,20 @@ RUNTIME_CAPABILITIES = {
                 "assurance_level",
                 "expires_at",
             ),
-            "UPDATE": ("revoked_at",),
+        },
+        # A revoked session is a marker row. It cannot be removed.
+        "session_revocations": {
+            "SELECT": SESSION_REVOCATIONS_COLUMNS,
+            "INSERT": ("session_id",),
         },
         "one_time_tokens": {
             "SELECT": ONE_TIME_TOKENS_COLUMNS,
             "INSERT": ("user_id", "purpose", "token_digest", "expires_at"),
-            "UPDATE": ("consumed_at",),
+        },
+        # A consumed token is a marker row. It cannot be removed.
+        "one_time_token_consumptions": {
+            "SELECT": ONE_TIME_TOKEN_CONSUMPTIONS_COLUMNS,
+            "INSERT": ("token_id",),
         },
         "admin_guard": {
             "SELECT": ADMIN_GUARD_COLUMNS,
@@ -533,9 +587,10 @@ RUNTIME_CAPABILITIES = {
         "users": {
             "SELECT": ("id", "is_active"),
         },
+        # Read only: only the "auth" capability and the user administration
+        # of the application account add generations.
         "account_auth_state": {
             "SELECT": ("user_id", "auth_generation"),
-            "UPDATE": ("auth_generation", "updated_at"),
         },
         "external_identities": {
             "SELECT": EXTERNAL_IDENTITIES_COLUMNS,
@@ -548,7 +603,9 @@ RUNTIME_CAPABILITIES = {
             "UPDATE": ("guard_version",),
         },
     },
-    # Removal of expired sessions and one-time tokens.
+    # Removal of expired sessions and one-time tokens. Their revocation and
+    # consumption markers have no privileges here: the foreign keys remove
+    # them together with their session or token (ON DELETE CASCADE).
     "auth_maintenance": {
         "sessions": {
             "SELECT": ("id", "expires_at"),
