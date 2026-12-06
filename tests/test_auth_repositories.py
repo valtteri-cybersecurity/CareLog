@@ -201,7 +201,9 @@ def test_select_password_credential_returns_only_credential_columns(migrated_cur
 
     result = select_password_credential(migrated_cursor, user_id)
 
-    assert set(result) == {"user_id", "verifier", "verifier_format", "version", "changed_at"}
+    assert set(result) == {
+        "id", "user_id", "verifier", "verifier_format", "version", "changed_at"
+    }
     assert result["verifier"] == "test-only-hash-5"
     assert result["version"] == 1
 
