@@ -1309,18 +1309,45 @@ def test_application_layer_does_not_use_the_primitives(layer):
     assert violations == []
 
 
-def test_no_module_outside_the_security_package_uses_the_primitives():
-    violations = []
+# The only reviewed use of the security package from outside it (SEC-07S): the
+# production startup gate must call the provider approval check. No primitive,
+# provider or key object may be imported this way.
+APPROVED_SECURITY_BOUNDARY = [
+    (
+        "carelog/config/startup.py",
+        "carelog.security.key_management.require_production_provider",
+    ),
+]
 
+
+def find_outside_security_imports():
+    """Return every carelog.security reference made outside that package."""
+    found = []
     for path in sorted(PACKAGE_ROOT.rglob("*.py")):
         if SECURITY_ROOT in path.parents:
             continue
         package_parts = list(path.relative_to(PROJECT_ROOT).parent.parts)
         source = path.read_text(encoding="utf-8")
         for name in find_security_imports(source, package_parts):
-            violations.append((str(path.relative_to(PROJECT_ROOT)), name))
+            found.append((str(path.relative_to(PROJECT_ROOT)), name))
+    return found
+
+
+def test_no_module_outside_the_security_package_uses_the_primitives():
+    violations = []
+
+    for reference in find_outside_security_imports():
+        if reference not in APPROVED_SECURITY_BOUNDARY:
+            violations.append(reference)
 
     assert violations == []
+
+
+def test_startup_gate_uses_the_approved_security_boundary():
+    references = find_outside_security_imports()
+
+    for approved in APPROVED_SECURITY_BOUNDARY:
+        assert approved in references
 
 
 def test_security_modules_have_no_broad_exception_handlers():

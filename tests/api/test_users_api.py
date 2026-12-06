@@ -40,7 +40,7 @@ EXPECTED_USER_FIELDS = {
 }
 
 USER_ROWS_SQL = """
-    SELECT id, email, display_name, role, is_active, password_hash
+    SELECT id, email, display_name, role, is_active
     FROM users
     ORDER BY id
 """
@@ -413,7 +413,7 @@ def test_list_users_openapi_contract(api_client):
 COUNT_USERS_SQL = "SELECT COUNT(*) FROM users"
 
 STORED_USER_SQL = """
-    SELECT email, display_name, role, is_active, password_hash
+    SELECT email, display_name, role, is_active
     FROM users
     WHERE id = %s
 """
@@ -437,6 +437,11 @@ def count_users(cursor):
     return cursor.fetchone()[0]
 
 
+def count_password_credentials(cursor, user_id):
+    cursor.execute("SELECT COUNT(*) FROM password_credentials WHERE user_id = %s", (user_id,))
+    return cursor.fetchone()[0]
+
+
 def read_stored_user(cursor, user_id):
     cursor.execute(STORED_USER_SQL, (user_id,))
     return cursor.fetchone()
@@ -452,14 +457,14 @@ def test_create_user_success(
     assert response.status_code == status.HTTP_201_CREATED
     assert set(response.json()) == {"id"}
 
-    # A new account is active and has no password
+    # A new account is active and has no password credential (v017)
     assert read_stored_user(migrated_cursor, response.json()["id"]) == (
         "new.user.test@example.com",
         "New User",
         role,
         True,
-        None,
     )
+    assert count_password_credentials(migrated_cursor, response.json()["id"]) == 0
 
 
 def test_create_user_default_role_is_worker(
@@ -489,7 +494,6 @@ def test_create_user_stores_trimmed_values(
         "Anna Testi",
         "worker",
         True,
-        None,
     )
 
 
@@ -643,7 +647,6 @@ def test_create_user_length_limits(
         name_at_limit,
         "worker",
         True,
-        None,
     )
 
     assert too_long_email.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
@@ -762,7 +765,6 @@ def test_create_user_with_application_account(
         "App Created",
         "worker",
         True,
-        None,
     )
 
     assert worker_response.status_code == status.HTTP_403_FORBIDDEN
@@ -1184,13 +1186,13 @@ def test_update_user_changes_only_sent_fields(
     assert response.status_code == status.HTTP_204_NO_CONTENT
     assert response.content == b""
 
-    # The values of the request are saved, the password hash is unchanged
+    # The values of the request are saved. The user row has no password
+    # column since v017, the credential table is not touched by this API.
     assert read_stored_user(migrated_cursor, worker_id) == (
         expected[0],
         expected[1],
         expected[2],
         True,
-        "test-only-hash",
     )
 
 
@@ -1868,7 +1870,7 @@ HISTORY_TABLES = (
 )
 
 USER_KEEP_COLUMNS_SQL = """
-    SELECT id, email, display_name, role, password_hash, created_at
+    SELECT id, email, display_name, role, created_at
     FROM users
     ORDER BY id
 """
@@ -1923,7 +1925,7 @@ def test_deactivate_user_success(
     # Only the active flag and the update time change
     stored_after = read_stored_user(migrated_cursor, user_id)
     assert stored_after[:3] == stored_before[:3]
-    assert stored_after[4] == stored_before[4]
+    assert stored_before[3] is True
     assert stored_after[3] is False
 
     migrated_cursor.execute(UPDATED_AFTER_USER_SQL, ("2026-01-01 00:00:00+00", user_id))

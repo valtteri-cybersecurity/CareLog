@@ -393,7 +393,7 @@ def test_grant_app_permissions_removes_old_privileges(app_database):
         ("GRANT DELETE ON expenses TO {}", "excessive privilege: DELETE on expenses"),
         ("GRANT TRUNCATE ON visits TO {}", "excessive privilege: TRUNCATE on visits"),
         ("GRANT SELECT ON schema_migrations TO {}", "on schema_migrations"),
-        ("GRANT SELECT (password_hash) ON users TO {}", "users.password_hash"),
+        ("GRANT SELECT ON password_credentials TO {}", "on password_credentials"),
         ("GRANT UPDATE (id) ON visit_trip_legs TO {}", "UPDATE on visit_trip_legs"),
         (
             "GRANT INSERT ON visit_note_history TO {}",
@@ -417,8 +417,8 @@ def test_check_app_permissions_rejects_excessive_privileges(app_database, grant_
     [
         ("GRANT INSERT ON users TO {}", "excessive privilege: INSERT on users"),
         ("GRANT UPDATE ON users TO {}", "excessive privilege: UPDATE on users"),
-        ("GRANT UPDATE (password_hash) ON users TO {}", "excessive privilege: UPDATE on users.password_hash"),
-        ("GRANT INSERT (password_hash) ON users TO {}", "excessive privilege: INSERT on users.password_hash"),
+        ("GRANT UPDATE (verifier) ON password_credentials TO {}", "on password_credentials"),
+        ("GRANT INSERT ON sessions TO {}", "excessive privilege: INSERT on sessions"),
         ("GRANT INSERT (is_active) ON users TO {}", "excessive privilege: INSERT on users.is_active"),
         ("GRANT UPDATE (created_at) ON users TO {}", "excessive privilege: UPDATE on users.created_at"),
         ("GRANT DELETE ON users TO {}", "excessive privilege: DELETE on users"),
@@ -457,12 +457,14 @@ def test_app_account_user_writes_are_limited_to_allowed_columns(app_database, ap
             (new_user_id,),
         )
 
-        # Password, id and the times are not writable, not even on insert
+        # Id and the times are not writable, not even on insert. The password
+        # verifiers are in password_credentials, which the application cannot
+        # write either.
         forbidden_insert_sql = [
             (
-                "INSERT INTO users (email, display_name, password_hash) "
-                "VALUES ('pw.test@example.com', 'Pw', 'x')",
-                (),
+                "INSERT INTO password_credentials (user_id, verifier, verifier_format) "
+                "VALUES (%s, 'test-only-hash-1', 'legacy')",
+                (new_user_id,),
             ),
             (
                 "INSERT INTO users (email, display_name, role, is_active) "
@@ -482,7 +484,7 @@ def test_app_account_user_writes_are_limited_to_allowed_columns(app_database, ap
         ]
 
         forbidden_update_sql = [
-            ("UPDATE users SET password_hash = 'x' WHERE id = %s", (new_user_id,)),
+            ("UPDATE password_credentials SET verifier = 'x' WHERE user_id = %s", (new_user_id,)),
             ("UPDATE users SET id = 999 WHERE id = %s", (new_user_id,)),
             ("UPDATE users SET created_at = CURRENT_TIMESTAMP WHERE id = %s", (new_user_id,)),
             ("UPDATE users SET updated_at = CURRENT_TIMESTAMP WHERE id = %s", (new_user_id,)),
@@ -496,11 +498,16 @@ def test_app_account_user_writes_are_limited_to_allowed_columns(app_database, ap
             )
 
     cursor.execute(
-        "SELECT display_name, role, is_active, password_hash FROM users WHERE id = %s",
+        "SELECT display_name, role, is_active FROM users WHERE id = %s",
         (new_user_id,),
     )
 
-    assert cursor.fetchone() == ("Changed Name", "admin", False, None)
+    assert cursor.fetchone() == ("Changed Name", "admin", False)
+
+    # The rejected statements changed no credential
+    cursor.execute("SELECT COUNT(*) FROM password_credentials WHERE user_id = %s", (new_user_id,))
+
+    assert cursor.fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("view_kind", ["VIEW", "MATERIALIZED VIEW"])
@@ -628,8 +635,8 @@ def test_grant_app_permissions_removes_default_privileges(app_database, default_
             "PUBLIC has default privilege USAGE on new sequences",
         ),
         (
-            "GRANT SELECT (password_hash) ON users TO PUBLIC",
-            "can read users.password_hash",
+            "GRANT SELECT ON password_credentials TO PUBLIC",
+            "excessive privilege: SELECT on password_credentials",
         ),
     ],
 )
@@ -654,6 +661,48 @@ def test_check_app_permissions_rejects_missing_account(app_database):
         postgres_permissions.check_app_permissions(cursor, "carelog_test_no_such_account")
 
 
+# The authentication tables (SEC-13). The application account has no
+# access to any of them: credentials, sessions and tokens belong to the
+# runtime accounts of test_auth_runtime_roles.py.
+AUTH_TABLES = (
+    "account_auth_state",
+    "password_credentials",
+    "external_identities",
+    "sessions",
+    "one_time_tokens",
+    "admin_guard",
+)
+
+
+@pytest.mark.parametrize("table", AUTH_TABLES)
+def test_app_account_has_no_access_to_auth_tables(app_database, table):
+    cursor, app_user, connect_as_app = app_database
+    postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
+
+    connection = connect_as_app()
+    connection.autocommit = True
+
+    with connection, connection.cursor() as app_cursor:
+        assert_postgres_error(
+            app_cursor, psycopg.errors.InsufficientPrivilege, "SELECT * FROM " + table
+        )
+        assert_postgres_error(
+            app_cursor, psycopg.errors.InsufficientPrivilege, "DELETE FROM " + table
+        )
+
+
+@pytest.mark.parametrize("table", AUTH_TABLES)
+def test_check_app_permissions_rejects_auth_table_grant(app_database, table):
+    cursor, app_user, connect_as_app = app_database
+    postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
+    cursor.execute(sql.SQL("GRANT SELECT ON {} TO {}").format(
+        sql.Identifier(table), sql.Identifier(app_user)
+    ))
+
+    with pytest.raises(RuntimeError, match="on " + table):
+        postgres_permissions.check_app_permissions(cursor, app_user)
+
+
 def test_app_account_cannot_change_schema(app_database):
     cursor, app_user, connect_as_app = app_database
     postgres_permissions.grant_app_permissions(cursor, app_user, get_table_owner(cursor))
@@ -668,20 +717,22 @@ def test_app_account_cannot_change_schema(app_database):
         "DROP TABLE expenses",
         "TRUNCATE visits",
         "DELETE FROM clients",
-        "SELECT password_hash FROM users",
+        "SELECT verifier FROM password_credentials",
         "INSERT INTO schema_migrations (version) VALUES (99)",
         "DELETE FROM schema_migrations",
         # The users table has only column privileges. Writes are limited
-        # to the columns granted by v016, so the password hash stays out.
-        "INSERT INTO users (email, display_name, password_hash) VALUES ('a@b.c', 'A', 'x')",
+        # to the columns granted by v016. The verifiers of v017 are in a
+        # table the application cannot read or write.
+        "INSERT INTO password_credentials (user_id, verifier, verifier_format) "
+        "VALUES (1, 'test-only-hash-1', 'legacy')",
         # role and is_active may be changed now (v016), but nothing else
-        "UPDATE users SET password_hash = 'x'",
+        "UPDATE password_credentials SET verifier = 'x'",
         "UPDATE users SET id = 99",
         "UPDATE users SET created_at = CURRENT_TIMESTAMP",
         "DELETE FROM users",
         # Row locks need UPDATE on some column, which v016 grants on the
-        # allowed columns. The locked password hash stays unreadable.
-        "SELECT password_hash FROM users FOR SHARE",
+        # allowed columns. The locked verifier stays unreadable.
+        "SELECT verifier FROM password_credentials FOR SHARE",
         # The created_by protection of v014 cannot be turned off
         "DROP TRIGGER trg_visits_created_by ON visits",
         "ALTER TABLE clients DISABLE TRIGGER trg_clients_created_by",
@@ -744,11 +795,11 @@ def test_app_account_can_check_user(app_database, app_users):
     connection.autocommit = True
 
     with connection, connection.cursor() as app_cursor:
-        # The application cannot read password hashes, so the check works
+        # The application cannot read password verifiers, so the check works
         # without them.
         assert_postgres_error(
             app_cursor, psycopg.errors.InsufficientPrivilege,
-            "SELECT password_hash FROM users",
+            "SELECT verifier FROM password_credentials",
         )
 
         user = get_active_user(app_cursor, worker_id)
